@@ -10,4 +10,5 @@ public interface IAppDbContext : ICurrentDbContext
     DbSet<Op> Ops { get; set; }
     DbSet<Avatar> Avatars { get; set; }
     DbSet<Setting> Settings { get; set; }
+    DbSet<PasswordResetRequest> PasswordResetRequests { get; set; }
 }

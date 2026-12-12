@@ -57,6 +57,8 @@ public class User : IRepositable, IDto<UserDto>
 
     public Avatar? Avatar { get; set; }
 
+    public PasswordResetRequest? PasswordResetRequest { get; set; }
+
     public UserDto ToDto()
     {
         return new UserDto

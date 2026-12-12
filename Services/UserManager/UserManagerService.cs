@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using DIAutowire.Attributes.Implementation;
 using DIAutowire.Attributes.Interface;
 using DIAutowire.Attributes.Method;
@@ -8,6 +9,7 @@ using HireMe.Objects;
 using HireMe.Services.Hasher;
 using HireMe.Services.TokenManager;
 using System.Text.RegularExpressions;
+using HireMe.Services.Email;
 
 namespace HireMe.Services.UserManager;
 
@@ -26,21 +28,27 @@ public partial class UserManagerService
 
     private readonly IRepository<User> _userRepository;
     private readonly IRepository<Op> _opRepository;
+    private readonly IRepository<PasswordResetRequest> _passwordResetRequestRepository;
     private readonly ITokenManagerService _tokenManagerService;
     private readonly IHasherService _hasherService;
     private readonly IConfiguration _configuration;
     private readonly ILogger<UserManagerService> _logger;
+    private readonly IEmailService _emailService;
 
     public UserManagerService(IRepository<User> userRepository, IRepository<Op> opRepository,
+        IRepository<PasswordResetRequest> passwordResetRequestRepository,
         ITokenManagerService tokenManagerService,
-        IHasherService hasherService, IConfiguration configuration, ILogger<UserManagerService> logger)
+        IHasherService hasherService, IConfiguration configuration, ILogger<UserManagerService> logger,
+        IEmailService emailService)
     {
         _userRepository = userRepository;
         _opRepository = opRepository;
+        _passwordResetRequestRepository = passwordResetRequestRepository;
         _tokenManagerService = tokenManagerService;
         _hasherService = hasherService;
         _configuration = configuration;
         _logger = logger;
+        _emailService = emailService;
     }
 
     /// <summary>
@@ -246,7 +254,7 @@ public partial class UserManagerService
         if (user is null)
             return null;
 
-        return VerifyPassword(password, user.Username, user.Password) ? await AppendOpToUser(user) : null;
+        return VerifyPassword(password, user.Username, user.Password) ? await HydrateOpDataToUser(user) : null;
     }
 
     /// <summary>
@@ -272,7 +280,7 @@ public partial class UserManagerService
     /// <param name="token">Token containing a user identifier.</param>
     /// <returns>The matching <see cref="User"/> or <see langword="null"/>.</returns>
     public async ValueTask<User?> GetUserByToken(Token token) =>
-        await AppendOpToUser(await _userRepository.Get(user => user.Id == token.UserId));
+        await HydrateOpDataToUser(await _userRepository.Get(user => user.Id == token.UserId));
 
     /// <summary>
     /// Invalidates all existing tokens for a user by rotating the user's token validation identifier.
@@ -296,15 +304,180 @@ public partial class UserManagerService
         return user.UserTokenValidationId;
     }
 
-    private async ValueTask<User?> AppendOpToUser(User? user)
+    /// <summary>
+    /// Resets a user's password after validating the account details and reset token.
+    /// </summary>
+    /// <param name="email">The email address identifying the user.</param>
+    /// <param name="newPassword">The new plain-text password to validate, hash, and store.</param>
+    /// <param name="resetToken">The plain-text password-reset token to verify.</param>
+    /// <returns>
+    /// A tuple whose <c>Success</c> value indicates whether the reset completed and whose
+    /// <c>ErrorMessage</c> describes a rejection or is empty on success.
+    /// </returns>
+    /// <remarks>
+    /// Registration validation checks the user's username and email as well as the new password.
+    /// After validation, the reset request's attempt count is incremented before the token is
+    /// verified. On success, the method updates the password, attempts to invalidate existing
+    /// authentication tokens, and deletes the reset request.
+    /// </remarks>
+    public async ValueTask<(bool Success, string ErrorMessage)> PerformPasswordReset(string email, string newPassword,
+        string resetToken)
     {
+        var user = await _userRepository.Get(u => u.Email == email);
+
         if (user is null)
-            return null;
+            return (false, "Request rejected.");
 
-        var op = await _opRepository.Get(op => op.UserId == user.Id);
-        user.Op = op;
+        var (resetRequest, _) = await AccessUserPasswordResetRequest(user, false, true);
 
-        return user;
+        if (resetRequest is null)
+            return (false, "Request rejected.");
+
+        var isPasswordValid = ValidateRegister(user.Username, user.Email, newPassword);
+
+        if (!isPasswordValid)
+            return (false, "New password does not meet the required criteria.");
+
+        (resetRequest, _) = await AccessUserPasswordResetRequest(user, false, false);
+
+        if (resetRequest is null)
+            return (false, "Unexpected error: reset request is no longer valid.");
+
+        var isTokenValid = VerifyPassword(resetToken, user.Username, resetRequest.ResetToken);
+
+        if (!isTokenValid)
+            return (false, "Request rejected.");
+
+        user.Password = HashPassword(newPassword, user.Username);
+        await _userRepository.Update(user);
+
+        await InvalidateUserTokens(user.Id);
+
+        await _passwordResetRequestRepository.Delete(resetRequest);
+
+        _logger.LogInformation("User {Username} password reset successfully", user.Username);
+
+        return (true, string.Empty);
+    }
+
+    /// <summary>
+    /// Initiates a password-reset flow for a user identified by email or username.
+    /// </summary>
+    /// <param name="emailOrUsername">
+    /// The email address or username used to locate the target user account.
+    /// </param>
+    /// <returns>
+    /// <see langword="false"/> only when the email service is disabled; otherwise <see langword="true"/>.
+    /// </returns>
+    /// <remarks>
+    /// This method is designed to reduce user-enumeration risk:
+    /// it returns <see langword="true"/> even when no matching user is found.
+    /// When a matching user exists, a reset token may be generated and queued for delivery via email.
+    /// </remarks>
+    public async ValueTask<bool> RequestPasswordReset(string emailOrUsername)
+    {
+        //return false only if email service is disabled to avoid giving away information about user's existence
+        if (!_emailService.IsEmailEnabled)
+        {
+            _logger.LogWarning("Password reset requested for {EmailOrUsername}, but email service is disabled.",
+                emailOrUsername);
+            return false;
+        }
+
+        var user = await _userRepository.Get(u => u.Email == emailOrUsername || u.Username == emailOrUsername);
+        if (user is null)
+        {
+            _logger.LogWarning("Password reset requested for {EmailOrUsername}, but no matching user was found.",
+                emailOrUsername);
+            return true;
+        }
+
+        var (_, generatedToken) = await AccessUserPasswordResetRequest(user, true, true);
+
+        if (generatedToken is not null)
+            await _emailService.EnqueueEmailAsync(user.Email, "HireMe! Password Reset Request", $"""
+                 <h2>Password Reset Request</h2>
+                 <p>We received a request to reset your password. Use the following token to reset your password:</p>
+                 <h3>{generatedToken}</h3>
+                 <p>This token is valid for a limited time. Please use it promptly to reset your password.</p>
+                 <p>If you did not request a password reset, please ignore this email.</p>
+                 """);
+
+        return true;
+    }
+
+    /// <summary>
+    /// Retrieves the current password-reset request for a user, optionally creating a new request and token
+    /// when no active request exists.
+    /// </summary>
+    /// <param name="user">The user whose password-reset request should be accessed.</param>
+    /// <param name="enableGeneration">
+    /// When <see langword="true"/>, creates a new reset request (and token) if none exists or the previous one expired.
+    /// When <see langword="false"/>, no new request is created.
+    /// </param>
+    /// <param name="seekOnly">
+    /// Controls attempt counting behavior:
+    /// <list type="bullet">
+    /// <item><description><see langword="true"/>: treat as lookup/issue flow and do not increment attempts after retrieval.</description></item>
+    /// <item><description><see langword="false"/>: increment <c>AttemptCount</c> for an existing request.</description></item>
+    /// </list>
+    /// </param>
+    /// <returns>
+    /// A tuple containing:
+    /// <list type="bullet">
+    /// <item><description><c>Request</c>: the active <see cref="PasswordResetRequest"/> if still valid and within attempt limits; otherwise <see langword="null"/>.</description></item>
+    /// <item><description><c>GeneratedToken</c>: the newly generated plain reset token when a new request is created; otherwise <see langword="null"/>.</description></item>
+    /// </list>
+    /// </returns>
+    /// <remarks>
+    /// Request lifetime and limits are controlled by configuration:
+    /// <c>PasswordReset:AttemptWindowInMinutes</c> and <c>PasswordReset:MaxAttempts</c>.
+    /// Expired requests are deleted before further processing.
+    /// </remarks>
+    public async ValueTask<(PasswordResetRequest? Request, string? GeneratedToken)> AccessUserPasswordResetRequest(
+        User user, bool enableGeneration, bool seekOnly)
+    {
+        var maxAttempts = _configuration.GetValue("PasswordReset:MaxAttempts", 5);
+        var attemptWindow = TimeSpan.FromMinutes(_configuration.GetValue("PasswordReset:AttemptWindowInMinutes", 15));
+        var now = DateTime.UtcNow;
+
+        string? generatedToken = null;
+        var resetRequest = await _passwordResetRequestRepository.Get(r => r.UserId == user.Id);
+
+        if (resetRequest?.RequestedAt.Add(attemptWindow) < now)
+        {
+            await _passwordResetRequestRepository.Delete(resetRequest);
+            resetRequest = null;
+        }
+
+        if (resetRequest is null)
+        {
+            if (!enableGeneration)
+                return (null, null);
+
+            generatedToken = RandomNumberGenerator.GetInt32(10_000_000).ToString("D7");
+
+            resetRequest = new PasswordResetRequest
+            {
+                Id = Guid.NewGuid(),
+                UserId = user.Id,
+                RequestedAt = now,
+                AttemptCount = seekOnly ? 1 : 0,
+                ResetToken = HashPassword(generatedToken, user.Username)
+            };
+
+            await _passwordResetRequestRepository.Add(resetRequest);
+        }
+
+        if (resetRequest.AttemptCount > maxAttempts)
+            resetRequest = null;
+        else if (!seekOnly)
+        {
+            resetRequest.AttemptCount++;
+            await _passwordResetRequestRepository.Update(resetRequest);
+        }
+
+        return (resetRequest, generatedToken);
     }
 
     /// <summary>
@@ -350,6 +523,8 @@ public partial class UserManagerService
         string email,
         string password)
     {
+        _logger.LogInformation("Validating user with username {Username}, email {Email}, and password length {PasswordLength}", username, email, password);
+
         if (username.Length < 3)
             return false;
 
@@ -360,6 +535,22 @@ public partial class UserManagerService
             return false;
 
         return true;
+    }
+
+    /// <summary>
+    /// Hydrates operator information to a user entity if the user has operator privileges.
+    /// </summary>
+    /// <param name="user">The user entity to which operator information should be hydrated.</param>
+    /// <returns><see langword="null"/> if the user is <see langword="null"/>; otherwise, the user entity with operator information hydrated.</returns>
+    private async ValueTask<User?> HydrateOpDataToUser(User? user)
+    {
+        if (user is null)
+            return null;
+
+        var op = await _opRepository.Get(op => op.UserId == user.Id);
+        user.Op = op;
+
+        return user;
     }
 
     /// <summary>

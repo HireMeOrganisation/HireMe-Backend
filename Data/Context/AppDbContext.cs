@@ -21,6 +21,7 @@ public class AppDbContext : DbContext, IAppDbContext
     public DbSet<Op> Ops { get; set; }
     public DbSet<Avatar> Avatars { get; set; }
     public DbSet<Setting> Settings { get; set; }
+    public DbSet<PasswordResetRequest> PasswordResetRequests { get; set; }
 
     /// <summary>
     /// Automatically applies any pending migrations to the database when the application starts.

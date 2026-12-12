@@ -45,6 +45,7 @@ public class BaseRepository<TEntity> : IRepository<TEntity> where TEntity : clas
     {
         await _context.Context.Set<TEntity>().AddAsync(entity);
         await _context.Context.SaveChangesAsync();
+        _context.Context.ChangeTracker.Clear();
         return entity;
     }
 
@@ -52,32 +53,40 @@ public class BaseRepository<TEntity> : IRepository<TEntity> where TEntity : clas
     {
         await _context.Context.Set<TEntity>().AddRangeAsync(entities);
         await _context.Context.SaveChangesAsync();
+        _context.Context.ChangeTracker.Clear();
     }
 
     public async Task Update(TEntity entity)
     {
         _context.Context.Set<TEntity>().Update(entity);
         await _context.Context.SaveChangesAsync();
+        _context.Context.ChangeTracker.Clear();
     }
 
     public async Task UpdateRange(IEnumerable<TEntity> entities)
     {
         _context.Context.Set<TEntity>().UpdateRange(entities);
         await _context.Context.SaveChangesAsync();
+        _context.Context.ChangeTracker.Clear();
     }
 
     public async Task Delete(TEntity entity)
     {
         _context.Context.Set<TEntity>().Remove(entity);
         await _context.Context.SaveChangesAsync();
+        _context.Context.ChangeTracker.Clear();
     }
 
     public async Task DeleteRange(IEnumerable<TEntity> entities)
     {
         _context.Context.Set<TEntity>().RemoveRange(entities);
         await _context.Context.SaveChangesAsync();
+        _context.Context.ChangeTracker.Clear();
     }
 
-    public async Task DeleteWhere(Expression<Func<TEntity, bool>> filter) =>
+    public async Task DeleteWhere(Expression<Func<TEntity, bool>> filter)
+    {
         await _context.Context.Set<TEntity>().Where(filter).ExecuteDeleteAsync();
+        _context.Context.ChangeTracker.Clear();
+    }
 }

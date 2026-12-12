@@ -60,6 +60,34 @@ namespace HireMe.Data.Migrations
                     b.ToTable("Ops");
                 });
 
+            modelBuilder.Entity("HireMe.Data.Entities.PasswordResetRequest", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("RequestedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ResetToken")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("UserId")
+                        .IsUnique();
+
+                    b.ToTable("PasswordResetRequests");
+                });
+
             modelBuilder.Entity("HireMe.Data.Entities.Setting", b =>
                 {
                     b.Property<Guid>("Id")
@@ -136,11 +164,24 @@ namespace HireMe.Data.Migrations
                     b.Navigation("User");
                 });
 
+            modelBuilder.Entity("HireMe.Data.Entities.PasswordResetRequest", b =>
+                {
+                    b.HasOne("HireMe.Data.Entities.User", "User")
+                        .WithOne("PasswordResetRequest")
+                        .HasForeignKey("HireMe.Data.Entities.PasswordResetRequest", "UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("User");
+                });
+
             modelBuilder.Entity("HireMe.Data.Entities.User", b =>
                 {
                     b.Navigation("Avatar");
 
                     b.Navigation("Op");
+
+                    b.Navigation("PasswordResetRequest");
                 });
 #pragma warning restore 612, 618
         }
