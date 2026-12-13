@@ -13,26 +13,40 @@ namespace HireMe.Services.Ai;
 /// <summary>
 /// Unified AI provider layer supporting OpenAI-Compatible endpoints, OpenCode Go,
 /// and Antigravity's headless <c>agy</c> CLI agent for both Heavy and Workhorse slots.
+/// API keys are resolved exclusively from application configuration (<c>appsettings*.json</c> / env vars).
 /// </summary>
 [Service]
 [Autowire]
 public partial class AiProviderService
 {
-    public const string DefaultOpenCodeGoBaseUrl = "https://opencode.ai/zen/go/v1";
+    public const string DefaultOpenCodeGoBaseUrl = "https://opencode.ai/inference/go/v1";
     public const string DefaultOpenAiBaseUrl = "https://api.openai.com/v1";
+    private const string ClientUserAgent = "HireMe-CVAgent/1.0";
 
     private readonly IConfiguratorService _configuratorService;
+    private readonly IConfiguration _configuration;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<AiProviderService> _logger;
 
     public AiProviderService(
         IConfiguratorService configuratorService,
+        IConfiguration configuration,
         IHttpClientFactory httpClientFactory,
         ILogger<AiProviderService> logger)
     {
         _configuratorService = configuratorService;
+        _configuration = configuration;
         _httpClientFactory = httpClientFactory;
         _logger = logger;
+    }
+
+    /// <summary>
+    /// Resolves the API key for a given slot from <c>appsettings</c> (<c>Ai:HeavyApiKey</c> or <c>Ai:WorkhorseApiKey</c>).
+    /// </summary>
+    public string ResolveApiKey(AiSlot slot)
+    {
+        var keyName = slot == AiSlot.Heavy ? "Ai:HeavyApiKey" : "Ai:WorkhorseApiKey";
+        return _configuration[keyName]?.Trim() ?? string.Empty;
     }
 
     public async Task<AiSlotConfig> GetSlotConfigAsync(AiSlot slot)
@@ -54,10 +68,10 @@ public partial class AiProviderService
             : DefaultOpenAiBaseUrl;
 
         var baseUrl = await _configuratorService.GetOrDefault(keys.BaseUrl, defaultBaseUrl);
-        var apiKey = await _configuratorService.GetSecret(keys.ApiKey);
+        var apiKey = ResolveApiKey(slot);
         var model = await _configuratorService.GetOrDefault(keys.Model, string.Empty);
         var executablePath = await _configuratorService.GetOrDefault(keys.ExecutablePath, "agy");
-        var effort = await _configuratorService.GetOrDefault(keys.Effort, slot == AiSlot.Heavy ? "high" : "medium");
+        var effort = await _configuratorService.GetOrDefault(keys.Effort, string.Empty);
         var agent = await _configuratorService.GetOrDefault(keys.Agent, string.Empty);
         var timeoutSeconds = await _configuratorService.GetInt(keys.TimeoutSeconds, slot == AiSlot.Heavy ? 180 : 120);
         var temperature = await _configuratorService.GetDouble(keys.Temperature, slot == AiSlot.Heavy ? 0.4 : 0.5);
@@ -83,8 +97,6 @@ public partial class AiProviderService
         AiSlot slot,
         AiProviderType provider,
         string baseUrl,
-        string? newApiKey,
-        bool clearApiKey,
         string model,
         AiWireFormat wireFormat,
         string executablePath,
@@ -102,16 +114,11 @@ public partial class AiProviderService
         await _configuratorService.Set(keys.WireFormat, wireFormat.ToString());
         await _configuratorService.Set(keys.ExecutablePath,
             string.IsNullOrWhiteSpace(executablePath) ? "agy" : executablePath.Trim());
-        await _configuratorService.Set(keys.Effort, string.IsNullOrWhiteSpace(effort) ? "medium" : effort.Trim());
+        await _configuratorService.Set(keys.Effort, effort.Trim());
         await _configuratorService.Set(keys.Agent, agent.Trim());
         await _configuratorService.Set(keys.TimeoutSeconds, Math.Clamp(timeoutSeconds, 10, 600).ToString(CultureInfo.InvariantCulture));
         await _configuratorService.Set(keys.Temperature, Math.Clamp(temperature, 0.0, 2.0).ToString(CultureInfo.InvariantCulture));
         await _configuratorService.Set(keys.MaxTokens, Math.Clamp(maxTokens, 64, 65536).ToString(CultureInfo.InvariantCulture));
-
-        if (clearApiKey)
-            await _configuratorService.SetSecret(keys.ApiKey, string.Empty);
-        else if (!string.IsNullOrWhiteSpace(newApiKey))
-            await _configuratorService.SetSecret(keys.ApiKey, newApiKey);
     }
 
     public async Task<AiCompletionResponse> CompleteAsync(
@@ -135,10 +142,12 @@ public partial class AiProviderService
                 AiProviderType.OpenCodeGo => await ListHttpModelsAsync(
                     string.IsNullOrWhiteSpace(config.BaseUrl) ? DefaultOpenCodeGoBaseUrl : config.BaseUrl,
                     config.ApiKey,
+                    isOpenCodeGo: true,
                     cancellationToken),
                 _ => await ListHttpModelsAsync(
                     string.IsNullOrWhiteSpace(config.BaseUrl) ? DefaultOpenAiBaseUrl : config.BaseUrl,
                     config.ApiKey,
+                    isOpenCodeGo: false,
                     cancellationToken)
             };
         }
@@ -154,10 +163,11 @@ public partial class AiProviderService
         CancellationToken cancellationToken = default)
     {
         var response = await CompleteWithConfigAsync(
-            config with { MaxTokens = Math.Min(config.MaxTokens, 64), TimeoutSeconds = Math.Min(config.TimeoutSeconds, 60) },
+            config with { MaxTokens = Math.Min(config.MaxTokens, 512), TimeoutSeconds = Math.Min(config.TimeoutSeconds, 60) },
             new AiCompletionRequest(
                 SystemPrompt: "You are a connectivity probe. Reply briefly.",
-                UserPrompt: "Reply with the single word OK."),
+                UserPrompt: "Reply with the single word OK.",
+                SessionId: $"hireme-probe-{config.Slot.ToString().ToLowerInvariant()}"),
             cancellationToken);
 
         return response.Success
@@ -181,16 +191,19 @@ public partial class AiProviderService
                         string.IsNullOrWhiteSpace(config.BaseUrl) ? DefaultOpenCodeGoBaseUrl : config.BaseUrl,
                         config,
                         request,
+                        isOpenCodeGo: true,
                         cancellationToken),
                 AiProviderType.OpenCodeGo => await CompleteViaOpenAiHttpAsync(
                     string.IsNullOrWhiteSpace(config.BaseUrl) ? DefaultOpenCodeGoBaseUrl : config.BaseUrl,
                     config,
                     request,
+                    isOpenCodeGo: true,
                     cancellationToken),
                 _ => await CompleteViaOpenAiHttpAsync(
                     string.IsNullOrWhiteSpace(config.BaseUrl) ? DefaultOpenAiBaseUrl : config.BaseUrl,
                     config,
                     request,
+                    isOpenCodeGo: false,
                     cancellationToken)
             };
 
@@ -208,6 +221,7 @@ public partial class AiProviderService
     private async Task<AiModelDiscoveryResult> ListHttpModelsAsync(
         string baseUrl,
         string apiKey,
+        bool isOpenCodeGo,
         CancellationToken cancellationToken)
     {
         var url = $"{baseUrl.TrimEnd('/')}/models";
@@ -215,6 +229,7 @@ public partial class AiProviderService
         client.Timeout = TimeSpan.FromSeconds(20);
 
         using var httpRequest = new HttpRequestMessage(HttpMethod.Get, url);
+        ApplyClientHeaders(httpRequest, isOpenCodeGo, sessionId: null);
         if (!string.IsNullOrWhiteSpace(apiKey))
             httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
@@ -268,6 +283,7 @@ public partial class AiProviderService
         string baseUrl,
         AiSlotConfig config,
         AiCompletionRequest request,
+        bool isOpenCodeGo,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(config.Model))
@@ -290,6 +306,9 @@ public partial class AiProviderService
             ["max_tokens"] = config.MaxTokens
         };
 
+        if (!string.IsNullOrWhiteSpace(config.Effort))
+            payload["reasoning_effort"] = config.Effort.Trim();
+
         if (!string.IsNullOrWhiteSpace(request.JsonSchema))
             payload["response_format"] = new { type = "json_object" };
 
@@ -298,6 +317,7 @@ public partial class AiProviderService
             Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
         };
 
+        ApplyClientHeaders(httpRequest, isOpenCodeGo, request.SessionId);
         if (!string.IsNullOrWhiteSpace(config.ApiKey))
             httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.ApiKey);
 
@@ -312,14 +332,28 @@ public partial class AiProviderService
         if (choices.GetArrayLength() == 0)
             throw new InvalidOperationException("Provider returned no choices.");
 
-        var messageContent = choices[0].GetProperty("message").GetProperty("content").GetString();
-        return messageContent ?? string.Empty;
+        var message = choices[0].GetProperty("message");
+        var messageContent = message.TryGetProperty("content", out var contentProp) &&
+                             contentProp.ValueKind == JsonValueKind.String
+            ? contentProp.GetString()
+            : null;
+
+        if (!string.IsNullOrWhiteSpace(messageContent))
+            return messageContent;
+
+        // Some reasoning models return reasoning_content if max_tokens was exhausted during thinking.
+        if (message.TryGetProperty("reasoning_content", out var reasoningProp) &&
+            reasoningProp.ValueKind == JsonValueKind.String)
+            return reasoningProp.GetString() ?? string.Empty;
+
+        return string.Empty;
     }
 
     private async Task<string> CompleteViaAnthropicHttpAsync(
         string baseUrl,
         AiSlotConfig config,
         AiCompletionRequest request,
+        bool isOpenCodeGo,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(config.Model))
@@ -329,16 +363,40 @@ public partial class AiProviderService
         using var client = _httpClientFactory.CreateClient();
         client.Timeout = TimeSpan.FromSeconds(config.TimeoutSeconds);
 
+        var effort = config.Effort.Trim().ToLowerInvariant();
+        var thinkingBudget = effort switch
+        {
+            "minimal" or "low" => 1024,
+            "medium" => 4096,
+            "high" => 8192,
+            "xhigh" or "max" => 16384,
+            _ => 0
+        };
+
+        var effectiveMaxTokens = thinkingBudget > 0
+            ? Math.Max(config.MaxTokens, thinkingBudget + 1024)
+            : config.MaxTokens;
+
         var payload = new Dictionary<string, object>
         {
             ["model"] = config.Model,
-            ["max_tokens"] = config.MaxTokens,
-            ["temperature"] = config.Temperature,
+            ["max_tokens"] = effectiveMaxTokens,
             ["messages"] = new[]
             {
                 new { role = "user", content = request.UserPrompt }
             }
         };
+
+        if (thinkingBudget > 0)
+        {
+            payload["thinking"] = new { type = "enabled", budget_tokens = thinkingBudget };
+        }
+        else
+        {
+            payload["temperature"] = config.Temperature;
+            if (effort == "none")
+                payload["thinking"] = new { type = "disabled" };
+        }
 
         if (!string.IsNullOrWhiteSpace(request.SystemPrompt))
             payload["system"] = request.SystemPrompt;
@@ -348,6 +406,7 @@ public partial class AiProviderService
             Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
         };
 
+        ApplyClientHeaders(httpRequest, isOpenCodeGo, request.SessionId);
         httpRequest.Headers.Add("anthropic-version", "2023-06-01");
         if (!string.IsNullOrWhiteSpace(config.ApiKey))
         {
@@ -367,13 +426,28 @@ public partial class AiProviderService
             var sb = new StringBuilder();
             foreach (var block in contentArr.EnumerateArray())
             {
-                if (block.TryGetProperty("text", out var textProp))
+                var blockType = block.TryGetProperty("type", out var typeProp) ? typeProp.GetString() : "text";
+                if (string.Equals(blockType, "text", StringComparison.OrdinalIgnoreCase) &&
+                    block.TryGetProperty("text", out var textProp))
                     sb.Append(textProp.GetString());
             }
             return sb.ToString();
         }
 
         return body;
+    }
+
+    private static void ApplyClientHeaders(HttpRequestMessage httpRequest, bool isOpenCodeGo, string? sessionId)
+    {
+        httpRequest.Headers.TryAddWithoutValidation("User-Agent", ClientUserAgent);
+
+        if (isOpenCodeGo)
+        {
+            var effectiveSessionId = string.IsNullOrWhiteSpace(sessionId)
+                ? $"hireme-{Guid.NewGuid():N}"
+                : sessionId.Trim();
+            httpRequest.Headers.TryAddWithoutValidation("x-opencode-session", effectiveSessionId);
+        }
     }
 
     private async Task<AiModelDiscoveryResult> ListAgyModelsAsync(
@@ -419,7 +493,6 @@ public partial class AiProviderService
 
         foreach (var rawLine in cleaned.Split('\n'))
         {
-            // Keep only the text after the last carriage return (strips spinner frames).
             var lastSegment = rawLine.Split('\r').Last().Trim();
             if (string.IsNullOrWhiteSpace(lastSegment) ||
                 lastSegment.StartsWith("Fetching", StringComparison.OrdinalIgnoreCase))
@@ -464,7 +537,6 @@ public partial class AiProviderService
                 {
                     FileName = executable,
                     WorkingDirectory = tempDir,
-                    RedirectStandardInput = true,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
@@ -472,7 +544,6 @@ public partial class AiProviderService
                 }
             };
 
-            process.StartInfo.ArgumentList.Add("--print");
             process.StartInfo.ArgumentList.Add("--output-format");
             process.StartInfo.ArgumentList.Add("json");
             process.StartInfo.ArgumentList.Add("--disable-slash-commands");
@@ -483,12 +554,6 @@ public partial class AiProviderService
             {
                 process.StartInfo.ArgumentList.Add("--model");
                 process.StartInfo.ArgumentList.Add(config.Model);
-            }
-
-            if (!string.IsNullOrWhiteSpace(config.Effort))
-            {
-                process.StartInfo.ArgumentList.Add("--effort");
-                process.StartInfo.ArgumentList.Add(config.Effort);
             }
 
             if (!string.IsNullOrWhiteSpace(config.Agent))
@@ -503,14 +568,14 @@ public partial class AiProviderService
                 process.StartInfo.ArgumentList.Add(schemaFilePath);
             }
 
-            process.Start();
-
             var combinedPrompt = string.IsNullOrWhiteSpace(request.SystemPrompt)
                 ? request.UserPrompt
                 : $"[SYSTEM INSTRUCTIONS]\n{request.SystemPrompt}\n\n[USER REQUEST]\n{request.UserPrompt}";
 
-            await process.StandardInput.WriteAsync(combinedPrompt);
-            process.StandardInput.Close();
+            process.StartInfo.ArgumentList.Add("--print");
+            process.StartInfo.ArgumentList.Add(combinedPrompt);
+
+            process.Start();
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(config.TimeoutSeconds + 15));
@@ -556,7 +621,16 @@ public partial class AiProviderService
             using var doc = JsonDocument.Parse(trimmed);
             if (doc.RootElement.ValueKind == JsonValueKind.Object)
             {
-                foreach (var propName in new[] { "result", "response", "text", "content", "output" })
+                if (doc.RootElement.TryGetProperty("status", out var statusProp) &&
+                    string.Equals(statusProp.GetString(), "ERROR", StringComparison.OrdinalIgnoreCase))
+                {
+                    var errMsg = doc.RootElement.TryGetProperty("error", out var errProp)
+                        ? errProp.GetString()
+                        : "agy returned status ERROR.";
+                    throw new InvalidOperationException(errMsg ?? "agy returned status ERROR.");
+                }
+
+                foreach (var propName in new[] { "response", "result", "text", "content", "output" })
                 {
                     if (doc.RootElement.TryGetProperty(propName, out var prop))
                     {
@@ -592,7 +666,6 @@ public partial class AiProviderService
     private static (
         DefinedSettings Provider,
         DefinedSettings BaseUrl,
-        DefinedSettings ApiKey,
         DefinedSettings Model,
         DefinedSettings WireFormat,
         DefinedSettings ExecutablePath,
@@ -605,7 +678,6 @@ public partial class AiProviderService
             ? (
                 DefinedSettings.HeavyAiProvider,
                 DefinedSettings.HeavyAiBaseUrl,
-                DefinedSettings.HeavyAiApiKey,
                 DefinedSettings.HeavyAiModel,
                 DefinedSettings.HeavyAiWireFormat,
                 DefinedSettings.HeavyAiExecutablePath,
@@ -618,7 +690,6 @@ public partial class AiProviderService
             : (
                 DefinedSettings.WorkhorseAiProvider,
                 DefinedSettings.WorkhorseAiBaseUrl,
-                DefinedSettings.WorkhorseAiApiKey,
                 DefinedSettings.WorkhorseAiModel,
                 DefinedSettings.WorkhorseAiWireFormat,
                 DefinedSettings.WorkhorseAiExecutablePath,
@@ -632,6 +703,6 @@ public partial class AiProviderService
     [GeneratedRegex(@"\x1B\[[0-9;]*[A-Za-z]", RegexOptions.Compiled)]
     private static partial Regex AnsiEscapeRegex();
 
-    [GeneratedRegex(@"\s{2,}", RegexOptions.Compiled)]
+    [GeneratedRegex(@"(?:\t+|\s{2,})", RegexOptions.Compiled)]
     private static partial Regex MultiWhitespaceRegex();
 }

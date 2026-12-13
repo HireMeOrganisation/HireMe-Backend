@@ -22,7 +22,8 @@ public record AiModelOption(
 public record AiCompletionRequest(
     string SystemPrompt,
     string UserPrompt,
-    string? JsonSchema = null);
+    string? JsonSchema = null,
+    string? SessionId = null);
 
 public record AiCompletionResponse(
     bool Success,

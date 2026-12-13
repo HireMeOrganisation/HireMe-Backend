@@ -10,7 +10,6 @@ public enum DefinedSettings
     // Heavy AI Model slot (Architect / Strategist)
     HeavyAiProvider,
     HeavyAiBaseUrl,
-    HeavyAiApiKey,
     HeavyAiModel,
     HeavyAiWireFormat,
     HeavyAiExecutablePath,
@@ -23,7 +22,6 @@ public enum DefinedSettings
     // Workhorse AI Model slot (Builder / Generator)
     WorkhorseAiProvider,
     WorkhorseAiBaseUrl,
-    WorkhorseAiApiKey,
     WorkhorseAiModel,
     WorkhorseAiWireFormat,
     WorkhorseAiExecutablePath,

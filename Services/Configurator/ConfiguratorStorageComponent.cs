@@ -40,7 +40,6 @@ public partial class ConfiguratorStorageComponent
             // Heavy AI defaults
             { DefinedSettings.HeavyAiProvider, "OpenAiCompatible" },
             { DefinedSettings.HeavyAiBaseUrl, "https://api.openai.com/v1" },
-            { DefinedSettings.HeavyAiApiKey, string.Empty },
             { DefinedSettings.HeavyAiModel, string.Empty },
             { DefinedSettings.HeavyAiWireFormat, "OpenAi" },
             { DefinedSettings.HeavyAiExecutablePath, "agy" },
@@ -52,8 +51,7 @@ public partial class ConfiguratorStorageComponent
 
             // Workhorse AI defaults
             { DefinedSettings.WorkhorseAiProvider, "OpenCodeGo" },
-            { DefinedSettings.WorkhorseAiBaseUrl, "https://opencode.ai/zen/go/v1" },
-            { DefinedSettings.WorkhorseAiApiKey, string.Empty },
+            { DefinedSettings.WorkhorseAiBaseUrl, "https://opencode.ai/inference/go/v1" },
             { DefinedSettings.WorkhorseAiModel, string.Empty },
             { DefinedSettings.WorkhorseAiWireFormat, "OpenAi" },
             { DefinedSettings.WorkhorseAiExecutablePath, "agy" },

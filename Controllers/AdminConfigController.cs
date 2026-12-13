@@ -81,8 +81,6 @@ public class AdminConfigController : ControllerBase
         AiSlot Slot,
         AiProviderType Provider,
         string BaseUrl,
-        string? ApiKey,
-        bool ClearApiKey,
         string Model,
         AiWireFormat WireFormat,
         string ExecutablePath,
@@ -100,8 +98,6 @@ public class AdminConfigController : ControllerBase
             slot: request.Slot,
             provider: request.Provider,
             baseUrl: request.BaseUrl,
-            newApiKey: request.ApiKey,
-            clearApiKey: request.ClearApiKey,
             model: request.Model,
             wireFormat: request.WireFormat,
             executablePath: request.ExecutablePath,
@@ -119,7 +115,6 @@ public class AdminConfigController : ControllerBase
         AiSlot Slot,
         AiProviderType Provider,
         string BaseUrl,
-        string? ApiKey,
         string Model,
         AiWireFormat WireFormat,
         string ExecutablePath,
@@ -133,7 +128,7 @@ public class AdminConfigController : ControllerBase
     [ProducesResponseType(typeof(AiModelDiscoveryResult), StatusCodes.Status200OK)]
     public async Task<IActionResult> FetchAiModels([FromBody] AiSlotProbeRequest request, CancellationToken cancellationToken)
     {
-        var effectiveConfig = await BuildEffectiveProbeConfigAsync(request);
+        var effectiveConfig = BuildEffectiveProbeConfig(request);
         var result = await _aiProviderService.ListModelsAsync(effectiveConfig, cancellationToken);
         return Ok(result);
     }
@@ -142,15 +137,14 @@ public class AdminConfigController : ControllerBase
     [ProducesResponseType(typeof(AiConnectionTestResult), StatusCodes.Status200OK)]
     public async Task<IActionResult> TestAiSlot([FromBody] AiSlotProbeRequest request, CancellationToken cancellationToken)
     {
-        var effectiveConfig = await BuildEffectiveProbeConfigAsync(request);
+        var effectiveConfig = BuildEffectiveProbeConfig(request);
         var result = await _aiProviderService.TestConnectionAsync(effectiveConfig, cancellationToken);
         return Ok(result);
     }
 
-    private async Task<AiSlotConfig> BuildEffectiveProbeConfigAsync(AiSlotProbeRequest request)
+    private AiSlotConfig BuildEffectiveProbeConfig(AiSlotProbeRequest request)
     {
-        var saved = await _aiProviderService.GetSlotConfigAsync(request.Slot);
-        var effectiveApiKey = !string.IsNullOrWhiteSpace(request.ApiKey) ? request.ApiKey.Trim() : saved.ApiKey;
+        var effectiveApiKey = _aiProviderService.ResolveApiKey(request.Slot);
 
         return new AiSlotConfig(
             Slot: request.Slot,
@@ -161,7 +155,7 @@ public class AdminConfigController : ControllerBase
             Model: request.Model.Trim(),
             WireFormat: request.WireFormat,
             ExecutablePath: string.IsNullOrWhiteSpace(request.ExecutablePath) ? "agy" : request.ExecutablePath.Trim(),
-            Effort: string.IsNullOrWhiteSpace(request.Effort) ? "medium" : request.Effort.Trim(),
+            Effort: request.Effort.Trim(),
             Agent: request.Agent.Trim(),
             TimeoutSeconds: Math.Clamp(request.TimeoutSeconds, 10, 600),
             Temperature: Math.Clamp(request.Temperature, 0.0, 2.0),
