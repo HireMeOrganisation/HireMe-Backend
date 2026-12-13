@@ -43,6 +43,15 @@ public class SecurityMiddleware
             if (!await AuthCheck(context, requestDataService, mustBeOp))
                 return;
 
+            if (prefix == "hangfire")
+            {
+                context.Response.OnStarting(() =>
+                {
+                    context.Response.Headers.Remove("X-Frame-Options");
+                    return Task.CompletedTask;
+                });
+            }
+
             await _next(context);
             return;
         }

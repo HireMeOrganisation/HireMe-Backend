@@ -1,5 +1,6 @@
 using DIAutowire.Extensions;
 using Hangfire;
+using Hangfire.Dashboard;
 using Hangfire.PostgreSql;
 using HireMe.Data.Context;
 using HireMe.Middlewares;
@@ -57,18 +58,36 @@ if (builder.Configuration.GetValue<bool>("EnableSwagger"))
 
 app.UseHttpsRedirection();
 
+var allowedOrigins = builder.Configuration.GetSection("AllowedOrigins").Get<string[]>();
+
 app.UseCors(policyBuilder =>
 {
-    policyBuilder.AllowAnyOrigin()
-        .AllowAnyMethod()
-        .AllowAnyHeader();
+    if (allowedOrigins is { Length: > 0 })
+    {
+        policyBuilder.WithOrigins(allowedOrigins)
+            .AllowAnyMethod()
+            .AllowAnyHeader()
+            .AllowCredentials();
+    }
+    else
+    {
+        policyBuilder.SetIsOriginAllowed(_ => true)
+            .AllowAnyMethod()
+            .AllowAnyHeader()
+            .AllowCredentials();
+    }
 });
 
 app.UseMiddleware<SecurityMiddleware>();
 
 app.MapControllers();
 
-app.UseHangfireDashboard();
+app.UseHangfireDashboard("/hangfire", new DashboardOptions
+{
+    Authorization = [],
+    DashboardTitle = "HireMe Jobs",
+    DisplayStorageConnectionString = false,
+});
 
 await app.Services.LaunchAutorun();
 

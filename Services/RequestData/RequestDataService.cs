@@ -18,6 +18,8 @@ namespace HireMe.Services.RequestData;
 [Autowire]
 public partial class RequestDataService
 {
+    public const string HangfireAuthCookieName = "hireme_hangfire_token";
+
     private readonly IHttpContextAccessor _httpContextAccessor;
     private readonly IUserManagerService _userManagerService;
     private readonly ITokenManagerService _tokenManagerService;
@@ -77,9 +79,19 @@ public partial class RequestDataService
     /// <returns>The decoded <see cref="Token"/> if parsing succeeds; otherwise <see langword="null"/>.</returns>
     private Token? GetToken()
     {
-        var tokenString = _httpContextAccessor.HttpContext?.Request.Headers.Authorization.FirstOrDefault()?
+        var context = _httpContextAccessor.HttpContext;
+        if (context is null)
+            return null;
+
+        var tokenString = context.Request.Headers.Authorization.FirstOrDefault()?
             .Split(" ") //get rid of the Bearer prefix
             .LastOrDefault();
+
+        if (string.IsNullOrWhiteSpace(tokenString) &&
+            context.Request.Path.StartsWithSegments("/hangfire", StringComparison.OrdinalIgnoreCase))
+        {
+            context.Request.Cookies.TryGetValue(HangfireAuthCookieName, out tokenString);
+        }
 
         return Token.FromBase64(tokenString);
     }
