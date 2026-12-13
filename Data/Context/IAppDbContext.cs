@@ -11,4 +11,7 @@ public interface IAppDbContext : ICurrentDbContext
     DbSet<Avatar> Avatars { get; set; }
     DbSet<Setting> Settings { get; set; }
     DbSet<PasswordResetRequest> PasswordResetRequests { get; set; }
+    DbSet<Space> Spaces { get; set; }
+    DbSet<SpaceMember> SpaceMembers { get; set; }
+    DbSet<CvApplication> CvApplications { get; set; }
 }

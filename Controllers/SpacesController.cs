@@ -1,0 +1,184 @@
+using HireMe.Attributes;
+using HireMe.Services.RequestData;
+using HireMe.Services.Spaces;
+using Microsoft.AspNetCore.Mvc;
+
+namespace HireMe.Controllers;
+
+[ApiController]
+[Route("[controller]")]
+public class SpacesController : ControllerBase
+{
+    private readonly ISpaceService _spaceService;
+    private readonly IRequestDataService _requestDataService;
+
+    public SpacesController(ISpaceService spaceService, IRequestDataService requestDataService)
+    {
+        _spaceService = spaceService;
+        _requestDataService = requestDataService;
+    }
+
+    [HttpGet("My")]
+    [ProducesResponseType(typeof(List<SpaceSummaryDto>), StatusCodes.Status200OK)]
+    public async Task<IActionResult> My([FromQuery] string? search = null)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var spaces = await _spaceService.GetMySpacesAsync(userId, isOp, search);
+        return Ok(spaces);
+    }
+
+    [HttpGet("All")]
+    [OpRequired]
+    [ProducesResponseType(typeof(List<SpaceSummaryDto>), StatusCodes.Status200OK)]
+    public async Task<IActionResult> All([FromQuery] string? search = null)
+    {
+        var (userId, _) = GetCurrentUser();
+        var spaces = await _spaceService.GetAllSpacesAsync(userId, search);
+        return Ok(spaces);
+    }
+
+    [HttpPost("Create")]
+    [ProducesResponseType(typeof(SpaceDetailDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> Create([FromBody] CreateSpaceRequest request)
+    {
+        var (userId, _) = GetCurrentUser();
+        var (success, errorMessage, space) = await _spaceService.CreateSpaceAsync(userId, request);
+        if (!success)
+            return BadRequest(new ProblemDetails { Title = "Error", Detail = errorMessage });
+
+        return Ok(space);
+    }
+
+    [HttpGet("{spaceId:guid}")]
+    [ProducesResponseType(typeof(SpaceDetailDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GetById(Guid spaceId)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (found, forbidden, space) = await _spaceService.GetSpaceDetailAsync(spaceId, userId, isOp);
+
+        if (!found)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = "Space not found." });
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = "You do not have access to this space." });
+
+        return Ok(space);
+    }
+
+    [HttpPut("{spaceId:guid}/Data")]
+    [ProducesResponseType(typeof(SpaceDetailDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> UpdateData(Guid spaceId, [FromBody] UpdateSpaceDataRequest request)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (found, forbidden, errorMessage, space) =
+            await _spaceService.UpdateSpaceDataAsync(spaceId, userId, isOp, request);
+
+        if (!found)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = errorMessage });
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = errorMessage });
+
+        if (!string.IsNullOrEmpty(errorMessage))
+            return BadRequest(new ProblemDetails { Title = "Error", Detail = errorMessage });
+
+        return Ok(space);
+    }
+
+    [HttpDelete("{spaceId:guid}")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> Delete(Guid spaceId)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (found, forbidden, errorMessage) = await _spaceService.DeleteSpaceAsync(spaceId, userId, isOp);
+
+        if (!found)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = errorMessage });
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = errorMessage });
+
+        return Ok();
+    }
+
+    [HttpGet("{spaceId:guid}/Access")]
+    [ProducesResponseType(typeof(SpaceAccessDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GetAccess(Guid spaceId)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (found, forbidden, access) = await _spaceService.GetSpaceAccessAsync(spaceId, userId, isOp);
+
+        if (!found)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = "Space not found." });
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = "You do not have access to this space." });
+
+        return Ok(access);
+    }
+
+    [HttpPost("{spaceId:guid}/Access/AddMod")]
+    [ProducesResponseType(typeof(SpaceAccessDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> AddMod(Guid spaceId, [FromBody] AddSpaceModRequest request)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (found, forbidden, errorMessage, access) =
+            await _spaceService.AddModAsync(spaceId, userId, isOp, request.UsernameOrEmail);
+
+        if (!found)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = errorMessage });
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = errorMessage });
+
+        if (!string.IsNullOrEmpty(errorMessage))
+            return BadRequest(new ProblemDetails { Title = "Error", Detail = errorMessage });
+
+        return Ok(access);
+    }
+
+    [HttpDelete("{spaceId:guid}/Access/{targetUserId:guid}")]
+    [ProducesResponseType(typeof(SpaceAccessDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> RemoveMod(Guid spaceId, Guid targetUserId)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (found, forbidden, errorMessage, access) =
+            await _spaceService.RemoveModAsync(spaceId, userId, isOp, targetUserId);
+
+        if (!found)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = errorMessage });
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = errorMessage });
+
+        if (!string.IsNullOrEmpty(errorMessage))
+            return BadRequest(new ProblemDetails { Title = "Error", Detail = errorMessage });
+
+        return Ok(access);
+    }
+
+    private (Guid UserId, bool IsOp) GetCurrentUser() =>
+        (Guid.Parse(_requestDataService.ValidatedUser!.Id), _requestDataService.IsOp);
+}

@@ -22,6 +22,51 @@ public class AppDbContext : DbContext, IAppDbContext
     public DbSet<Avatar> Avatars { get; set; }
     public DbSet<Setting> Settings { get; set; }
     public DbSet<PasswordResetRequest> PasswordResetRequests { get; set; }
+    public DbSet<Space> Spaces { get; set; }
+    public DbSet<SpaceMember> SpaceMembers { get; set; }
+    public DbSet<CvApplication> CvApplications { get; set; }
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        base.OnModelCreating(modelBuilder);
+
+        modelBuilder.Entity<Space>(entity =>
+        {
+            entity.HasIndex(s => s.InboundAliasToken).IsUnique();
+            entity.Property(s => s.ProfileDataJson).HasColumnType("jsonb");
+
+            entity.HasOne(s => s.Owner)
+                .WithMany()
+                .HasForeignKey(s => s.OwnerUserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<SpaceMember>(entity =>
+        {
+            entity.HasIndex(m => new { m.SpaceId, m.UserId }).IsUnique();
+
+            entity.HasOne(m => m.Space)
+                .WithMany(s => s.Members)
+                .HasForeignKey(m => m.SpaceId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasOne(m => m.User)
+                .WithMany()
+                .HasForeignKey(m => m.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<CvApplication>(entity =>
+        {
+            entity.HasIndex(a => new { a.SpaceId, a.UpdatedAt });
+            entity.HasIndex(a => new { a.SpaceId, a.Status });
+
+            entity.HasOne(a => a.Space)
+                .WithMany()
+                .HasForeignKey(a => a.SpaceId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+    }
 
     /// <summary>
     /// Automatically applies any pending migrations to the database when the application starts.
