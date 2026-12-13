@@ -293,6 +293,74 @@ namespace HireMe.Data.Migrations
                     b.ToTable("Spaces");
                 });
 
+            modelBuilder.Entity("HireMe.Data.Entities.SpaceEmail", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("BodyHtml")
+                        .HasColumnType("text");
+
+                    b.Property<string>("BodyText")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<Guid?>("CvApplicationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ExternalMessageId")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<string>("FromAddress")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("FromName")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<DateTime>("ImportedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("IsRead")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("MatchedRecipient")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<DateTime>("ReceivedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("SpaceId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Subject")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<string>("ToAddress")
+                        .IsRequired()
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CvApplicationId");
+
+                    b.HasIndex("SpaceId", "ExternalMessageId")
+                        .IsUnique();
+
+                    b.HasIndex("SpaceId", "ReceivedAt");
+
+                    b.ToTable("SpaceEmails");
+                });
+
             modelBuilder.Entity("HireMe.Data.Entities.SpaceMember", b =>
                 {
                     b.Property<Guid>("Id")
@@ -433,6 +501,24 @@ namespace HireMe.Data.Migrations
                         .IsRequired();
 
                     b.Navigation("Owner");
+                });
+
+            modelBuilder.Entity("HireMe.Data.Entities.SpaceEmail", b =>
+                {
+                    b.HasOne("HireMe.Data.Entities.CvApplication", "CvApplication")
+                        .WithMany()
+                        .HasForeignKey("CvApplicationId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("HireMe.Data.Entities.Space", "Space")
+                        .WithMany()
+                        .HasForeignKey("SpaceId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("CvApplication");
+
+                    b.Navigation("Space");
                 });
 
             modelBuilder.Entity("HireMe.Data.Entities.SpaceMember", b =>

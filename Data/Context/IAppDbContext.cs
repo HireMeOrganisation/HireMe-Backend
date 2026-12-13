@@ -15,4 +15,5 @@ public interface IAppDbContext : ICurrentDbContext
     DbSet<SpaceMember> SpaceMembers { get; set; }
     DbSet<CvApplication> CvApplications { get; set; }
     DbSet<GeneratedCv> GeneratedCvs { get; set; }
+    DbSet<SpaceEmail> SpaceEmails { get; set; }
 }
