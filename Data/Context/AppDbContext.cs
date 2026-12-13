@@ -25,6 +25,7 @@ public class AppDbContext : DbContext, IAppDbContext
     public DbSet<Space> Spaces { get; set; }
     public DbSet<SpaceMember> SpaceMembers { get; set; }
     public DbSet<CvApplication> CvApplications { get; set; }
+    public DbSet<GeneratedCv> GeneratedCvs { get; set; }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -64,6 +65,17 @@ public class AppDbContext : DbContext, IAppDbContext
             entity.HasOne(a => a.Space)
                 .WithMany()
                 .HasForeignKey(a => a.SpaceId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<GeneratedCv>(entity =>
+        {
+            entity.HasIndex(c => new { c.CvApplicationId, c.Version }).IsUnique();
+            entity.HasIndex(c => new { c.CvApplicationId, c.CreatedAt });
+
+            entity.HasOne(c => c.CvApplication)
+                .WithMany()
+                .HasForeignKey(c => c.CvApplicationId)
                 .OnDelete(DeleteBehavior.Cascade);
         });
     }

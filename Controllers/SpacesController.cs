@@ -1,4 +1,5 @@
 using HireMe.Attributes;
+using HireMe.Services.CvGeneration;
 using HireMe.Services.RequestData;
 using HireMe.Services.Spaces;
 using Microsoft.AspNetCore.Mvc;
@@ -10,11 +11,16 @@ namespace HireMe.Controllers;
 public class SpacesController : ControllerBase
 {
     private readonly ISpaceService _spaceService;
+    private readonly ICvGenerationService _cvGenerationService;
     private readonly IRequestDataService _requestDataService;
 
-    public SpacesController(ISpaceService spaceService, IRequestDataService requestDataService)
+    public SpacesController(
+        ISpaceService spaceService,
+        ICvGenerationService cvGenerationService,
+        IRequestDataService requestDataService)
     {
         _spaceService = spaceService;
+        _cvGenerationService = cvGenerationService;
         _requestDataService = requestDataService;
     }
 
@@ -91,6 +97,33 @@ public class SpacesController : ControllerBase
             return BadRequest(new ProblemDetails { Title = "Error", Detail = errorMessage });
 
         return Ok(space);
+    }
+
+    [HttpPost("{spaceId:guid}/AiAssistProfile")]
+    [ProducesResponseType(typeof(AiAssistProfileResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> AiAssistProfile(
+        Guid spaceId,
+        [FromBody] AiAssistProfileRequest request,
+        CancellationToken cancellationToken)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (forbidden, notFound, errorMessage, result) =
+            await _cvGenerationService.AssistSpaceProfileAsync(spaceId, userId, isOp, request, cancellationToken);
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = errorMessage });
+
+        if (notFound)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = errorMessage });
+
+        if (!string.IsNullOrEmpty(errorMessage) || result is null)
+            return BadRequest(new ProblemDetails { Title = "Error", Detail = errorMessage });
+
+        return Ok(result);
     }
 
     [HttpDelete("{spaceId:guid}")]

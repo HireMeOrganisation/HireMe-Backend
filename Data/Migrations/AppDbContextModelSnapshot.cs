@@ -111,6 +111,67 @@ namespace HireMe.Data.Migrations
                     b.ToTable("CvApplications");
                 });
 
+            modelBuilder.Entity("HireMe.Data.Entities.GeneratedCv", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTime?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("CustomInstructions")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("CvApplicationId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasColumnType("text");
+
+                    b.Property<string>("HangfireJobId")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("HeavyBlueprintJson")
+                        .HasColumnType("text");
+
+                    b.Property<string>("HeavyModelUsed")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<byte[]>("PdfBytes")
+                        .HasColumnType("bytea");
+
+                    b.Property<string>("RenderedHtml")
+                        .HasColumnType("text");
+
+                    b.Property<string>("ScrapedJobText")
+                        .HasColumnType("text");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("Version")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("WorkhorseModelUsed")
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CvApplicationId", "CreatedAt");
+
+                    b.HasIndex("CvApplicationId", "Version")
+                        .IsUnique();
+
+                    b.ToTable("GeneratedCvs");
+                });
+
             modelBuilder.Entity("HireMe.Data.Entities.Op", b =>
                 {
                     b.Property<Guid>("Id")
@@ -328,6 +389,17 @@ namespace HireMe.Data.Migrations
                         .IsRequired();
 
                     b.Navigation("Space");
+                });
+
+            modelBuilder.Entity("HireMe.Data.Entities.GeneratedCv", b =>
+                {
+                    b.HasOne("HireMe.Data.Entities.CvApplication", "CvApplication")
+                        .WithMany()
+                        .HasForeignKey("CvApplicationId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("CvApplication");
                 });
 
             modelBuilder.Entity("HireMe.Data.Entities.Op", b =>

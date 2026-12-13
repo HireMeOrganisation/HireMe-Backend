@@ -1,4 +1,5 @@
 using HireMe.Data.Entities;
+using HireMe.Services.CvGeneration;
 using HireMe.Services.CvTracker;
 using HireMe.Services.RequestData;
 using Microsoft.AspNetCore.Mvc;
@@ -10,11 +11,16 @@ namespace HireMe.Controllers;
 public class CvTrackerController : ControllerBase
 {
     private readonly ICvTrackerService _cvTrackerService;
+    private readonly ICvGenerationService _cvGenerationService;
     private readonly IRequestDataService _requestDataService;
 
-    public CvTrackerController(ICvTrackerService cvTrackerService, IRequestDataService requestDataService)
+    public CvTrackerController(
+        ICvTrackerService cvTrackerService,
+        ICvGenerationService cvGenerationService,
+        IRequestDataService requestDataService)
     {
         _cvTrackerService = cvTrackerService;
+        _cvGenerationService = cvGenerationService;
         _requestDataService = requestDataService;
     }
 
@@ -141,6 +147,109 @@ public class CvTrackerController : ControllerBase
 
         if (!found)
             return NotFound(new ProblemDetails { Title = "Not Found", Detail = "Application not found." });
+
+        return Ok();
+    }
+
+    [HttpGet("{applicationId:guid}/Cvs")]
+    [ProducesResponseType(typeof(List<GeneratedCvSummaryDto>), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> ListCvs(Guid spaceId, Guid applicationId)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (forbidden, appNotFound, cvs) =
+            await _cvGenerationService.ListForApplicationAsync(spaceId, applicationId, userId, isOp);
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = "You do not have access to this space." });
+
+        if (appNotFound)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = "Application not found." });
+
+        return Ok(cvs);
+    }
+
+    [HttpGet("{applicationId:guid}/Cvs/{cvId:guid}")]
+    [ProducesResponseType(typeof(GeneratedCvDetailDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GetCvDetail(Guid spaceId, Guid applicationId, Guid cvId)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (forbidden, notFound, cv) =
+            await _cvGenerationService.GetDetailAsync(spaceId, applicationId, cvId, userId, isOp);
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = "You do not have access to this space." });
+
+        if (notFound)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = "Generated CV not found." });
+
+        return Ok(cv);
+    }
+
+    [HttpPost("{applicationId:guid}/GenerateCv")]
+    [ProducesResponseType(typeof(GeneratedCvSummaryDto), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GenerateCv(
+        Guid spaceId,
+        Guid applicationId,
+        [FromBody] EnqueueCvGenerationRequest? request = null)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (forbidden, appNotFound, cv) = await _cvGenerationService.EnqueueGenerationAsync(
+            spaceId, applicationId, userId, isOp, request?.CustomInstructions);
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = "You do not have access to this space." });
+
+        if (appNotFound)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = "Application not found." });
+
+        return Ok(cv);
+    }
+
+    [HttpGet("{applicationId:guid}/Cvs/{cvId:guid}/Download")]
+    [ProducesResponseType(typeof(byte[]), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> DownloadCvPdf(Guid spaceId, Guid applicationId, Guid cvId)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (forbidden, notFound, pdfBytes, fileName) =
+            await _cvGenerationService.GetPdfDownloadAsync(spaceId, applicationId, cvId, userId, isOp);
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = "You do not have access to this space." });
+
+        if (notFound || pdfBytes is null)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = "Rendered PDF not found for this CV version." });
+
+        return File(pdfBytes, "application/pdf", fileName);
+    }
+
+    [HttpDelete("{applicationId:guid}/Cvs/{cvId:guid}")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> DeleteCv(Guid spaceId, Guid applicationId, Guid cvId)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (forbidden, notFound) =
+            await _cvGenerationService.DeleteVersionAsync(spaceId, applicationId, cvId, userId, isOp);
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = "You do not have access to this space." });
+
+        if (notFound)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = "Generated CV not found." });
 
         return Ok();
     }
