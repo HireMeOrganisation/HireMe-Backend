@@ -15,7 +15,8 @@ public partial class ConfiguratorStorageComponent
     private readonly ILogger<ConfiguratorStorageComponent> _logger;
     private readonly ServiceResolver<IRepository<Setting>> _settingRepositoryResolver;
 
-    public ConfiguratorStorageComponent(ServiceResolver<IRepository<Setting>> settingRepositoryResolver, ILogger<ConfiguratorStorageComponent> logger)
+    public ConfiguratorStorageComponent(ServiceResolver<IRepository<Setting>> settingRepositoryResolver,
+        ILogger<ConfiguratorStorageComponent> logger)
     {
         _settingRepositoryResolver = settingRepositoryResolver;
         _logger = logger;
@@ -34,7 +35,33 @@ public partial class ConfiguratorStorageComponent
             { DefinedSettings.EnableUserRegistration, "true" },
             { DefinedSettings.EnableUserLogin, "true" },
             { DefinedSettings.EnableTurnstile, "true" },
-            { DefinedSettings.EnablePasswordReset, "true" }
+            { DefinedSettings.EnablePasswordReset, "true" },
+
+            // Heavy AI defaults
+            { DefinedSettings.HeavyAiProvider, "OpenAiCompatible" },
+            { DefinedSettings.HeavyAiBaseUrl, "https://api.openai.com/v1" },
+            { DefinedSettings.HeavyAiApiKey, string.Empty },
+            { DefinedSettings.HeavyAiModel, string.Empty },
+            { DefinedSettings.HeavyAiWireFormat, "OpenAi" },
+            { DefinedSettings.HeavyAiExecutablePath, "agy" },
+            { DefinedSettings.HeavyAiEffort, "high" },
+            { DefinedSettings.HeavyAiAgent, string.Empty },
+            { DefinedSettings.HeavyAiTimeoutSeconds, "180" },
+            { DefinedSettings.HeavyAiTemperature, "0.4" },
+            { DefinedSettings.HeavyAiMaxTokens, "4096" },
+
+            // Workhorse AI defaults
+            { DefinedSettings.WorkhorseAiProvider, "OpenCodeGo" },
+            { DefinedSettings.WorkhorseAiBaseUrl, "https://opencode.ai/zen/go/v1" },
+            { DefinedSettings.WorkhorseAiApiKey, string.Empty },
+            { DefinedSettings.WorkhorseAiModel, string.Empty },
+            { DefinedSettings.WorkhorseAiWireFormat, "OpenAi" },
+            { DefinedSettings.WorkhorseAiExecutablePath, "agy" },
+            { DefinedSettings.WorkhorseAiEffort, "medium" },
+            { DefinedSettings.WorkhorseAiAgent, string.Empty },
+            { DefinedSettings.WorkhorseAiTimeoutSeconds, "120" },
+            { DefinedSettings.WorkhorseAiTemperature, "0.5" },
+            { DefinedSettings.WorkhorseAiMaxTokens, "8192" },
         };
 
         var existingSettings = await settingRepository.All();
@@ -42,17 +69,12 @@ public partial class ConfiguratorStorageComponent
 
         foreach (var (key, value) in defaultValues)
         {
-            _logger.LogInformation("Initializing setting '{SettingKey}' with default value '{DefaultValue}'", key, value);
-
-            // Populate the cache with default values initially.
             SettingsCache[key.ToString()] = value;
 
-            // If a setting exists in storage, prefer its persisted value.
             var existingSetting = existingSettings.FirstOrDefault(s => s.Key == key.ToString());
 
             if (existingSetting is not null)
             {
-                _logger.LogInformation("Found existing setting '{SettingKey}' with value '{ExistingValue}'", key, existingSetting.Value);
                 SettingsCache[key.ToString()] = existingSetting.Value;
                 continue;
             }
@@ -64,13 +86,12 @@ public partial class ConfiguratorStorageComponent
             };
 
             settingsToAdd.Add(newSetting);
-            _logger.LogInformation("Added new setting '{SettingKey}' with value '{NewValue}'", key, newSetting.Value);
             SettingsCache[key.ToString()] = newSetting.Value;
         }
 
         if (settingsToAdd.Any())
             await settingRepository.AddRange(settingsToAdd);
 
-        _logger.LogInformation("Settings cache initialization complete.");
+        _logger.LogInformation("Settings cache initialization complete ({Count} settings loaded).", SettingsCache.Count);
     }
 }

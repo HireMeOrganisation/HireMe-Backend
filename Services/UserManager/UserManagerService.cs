@@ -124,32 +124,117 @@ public partial class UserManagerService
     }
 
     /// <summary>
-    /// Toggles the active status of a user account.
+    /// Lists all users with their operator status hydrated, optionally filtered by username or email.
     /// </summary>
-    /// <param name="userId">Identifier of the user to toggle active status.</param>
-    public async Task SwitchUserActiveStatus(Guid userId)
+    public async ValueTask<List<UserDto>> GetAllUsers(string? search = null)
     {
-        var user = await _userRepository.Get(user => user.Id == userId);
+        var normalizedSearch = search?.Trim();
+        var users = string.IsNullOrWhiteSpace(normalizedSearch)
+            ? await _userRepository.All()
+            : await _userRepository.All(u =>
+                u.Username.Contains(normalizedSearch) || u.Email.Contains(normalizedSearch));
 
-        if (user is null)
-            return;
+        var ops = await _opRepository.All();
+        var opsByUserId = ops.ToDictionary(op => op.UserId);
 
-        user.IsActive = !user.IsActive;
-        await _userRepository.Update(user);
+        foreach (var user in users)
+        {
+            if (opsByUserId.TryGetValue(user.Id, out var op))
+                user.Op = op;
+        }
 
-        _logger.LogInformation("User {Username} active status toggled to {IsActive}", user.Username, user.IsActive);
+        return users
+            .OrderByDescending(u => u.DateJoined)
+            .Select(u => u.ToDto())
+            .ToList();
     }
 
     /// <summary>
-    /// Toggles the operator privileges of a user account.
+    /// Retrieves a single user by ID with operator status hydrated.
     /// </summary>
-    /// <param name="userId">Identifier of the user to toggle operator privileges.</param>
-    public async Task SwitchUserOpStatus(Guid userId)
+    public async ValueTask<UserDto?> GetUserById(Guid userId)
     {
-        var user = await _userRepository.Get(user => user.Id == userId);
+        var user = await HydrateOpDataToUser(await _userRepository.Get(u => u.Id == userId));
+        return user?.ToDto();
+    }
+
+    /// <summary>
+    /// Toggles the active status of a user account and invalidates tokens when disabled.
+    /// </summary>
+    /// <param name="userId">Identifier of the user to toggle active status.</param>
+    public async ValueTask<(bool Success, string ErrorMessage, UserDto? User)> SwitchUserActiveStatus(Guid userId)
+    {
+        var user = await HydrateOpDataToUser(await _userRepository.Get(user => user.Id == userId));
 
         if (user is null)
-            return;
+            return (false, "User not found.", null);
+
+        user.IsActive = !user.IsActive;
+        if (!user.IsActive)
+            user.UserTokenValidationId = Guid.NewGuid();
+
+        await _userRepository.Update(user);
+
+        _logger.LogInformation("User {Username} active status toggled to {IsActive}", user.Username, user.IsActive);
+        return (true, string.Empty, user.ToDto());
+    }
+
+    /// <summary>
+    /// Bans or unbans a user account, invalidating active tokens when banned.
+    /// </summary>
+    public async ValueTask<(bool Success, string ErrorMessage, UserDto? User)> SetUserBanStatus(
+        Guid userId, bool isBanned, string? banReason = null)
+    {
+        var user = await HydrateOpDataToUser(await _userRepository.Get(u => u.Id == userId));
+
+        if (user is null)
+            return (false, "User not found.", null);
+
+        user.IsBanned = isBanned;
+        user.BanReason = isBanned ? (string.IsNullOrWhiteSpace(banReason) ? null : banReason.Trim()) : null;
+        user.BannedAt = isBanned ? DateTime.UtcNow : null;
+
+        if (isBanned)
+            user.UserTokenValidationId = Guid.NewGuid();
+
+        await _userRepository.Update(user);
+
+        _logger.LogInformation("User {Username} ban status set to {IsBanned}", user.Username, isBanned);
+        return (true, string.Empty, user.ToDto());
+    }
+
+    /// <summary>
+    /// Sets a user's password directly (operator action) and invalidates all active tokens.
+    /// </summary>
+    public async ValueTask<(bool Success, string ErrorMessage)> AdminSetUserPassword(Guid userId, string newPassword)
+    {
+        if (string.IsNullOrEmpty(newPassword) || newPassword.Length < 8)
+            return (false, "Password must be at least 8 characters long.");
+
+        var user = await _userRepository.Get(u => u.Id == userId);
+
+        if (user is null)
+            return (false, "User not found.");
+
+        user.Password = HashPassword(newPassword, user.Username);
+        user.UserTokenValidationId = Guid.NewGuid();
+
+        await _userRepository.Update(user);
+
+        _logger.LogInformation("Operator reset password for user {Username}", user.Username);
+        return (true, string.Empty);
+    }
+
+    /// <summary>
+    /// Toggles the operator privileges of a user account, preventing removal of the final operator.
+    /// </summary>
+    /// <param name="userId">Identifier of the user to toggle operator privileges.</param>
+    public async ValueTask<(bool Success, string ErrorMessage, UserDto? User)> SwitchUserOpStatus(Guid userId)
+    {
+        var user = await HydrateOpDataToUser(await _userRepository.Get(user => user.Id == userId));
+
+        if (user is null)
+            return (false, "User not found.", null);
 
         if (user.Op is null)
         {
@@ -164,28 +249,40 @@ public partial class UserManagerService
         }
         else
         {
+            var opsCount = await _opRepository.Count(_ => true);
+            if (opsCount <= 1)
+                return (false, "Cannot remove operator privileges from the last remaining operator.", null);
+
             await _opRepository.Delete(user.Op);
             user.Op = null;
             _logger.LogInformation("User {Username} operator privileges revoked", user.Username);
         }
 
-        await _userRepository.Update(user);
+        return (true, string.Empty, user.ToDto());
     }
 
     /// <summary>
-    /// Permanently deletes a user account.
+    /// Permanently deletes a user account, preventing deletion of the last operator.
     /// </summary>
     /// <param name="userId">Identifier of the user to delete.</param>
-    public async Task DeleteUser(Guid userId)
+    public async ValueTask<(bool Success, string ErrorMessage)> DeleteUser(Guid userId)
     {
-        var user = await _userRepository.Get(user => user.Id == userId);
+        var user = await HydrateOpDataToUser(await _userRepository.Get(user => user.Id == userId));
 
         if (user is null)
-            return;
+            return (false, "User not found.");
+
+        if (user.Op is not null)
+        {
+            var opsCount = await _opRepository.Count(_ => true);
+            if (opsCount <= 1)
+                return (false, "Cannot delete the last remaining operator.");
+        }
 
         await _userRepository.Delete(user);
 
         _logger.LogInformation("User {Username} deleted", user.Username);
+        return (true, string.Empty);
     }
 
     /// <summary>
@@ -251,7 +348,7 @@ public partial class UserManagerService
     {
         var user = await _userRepository.Get(user => user.Username == usernameOrEmail || user.Email == usernameOrEmail);
 
-        if (user is null)
+        if (user is null || !user.IsActive || user.IsBanned)
             return null;
 
         return VerifyPassword(password, user.Username, user.Password) ? await HydrateOpDataToUser(user) : null;
@@ -266,7 +363,7 @@ public partial class UserManagerService
     {
         var user = await GetUserByToken(token);
 
-        if (user is null)
+        if (user is null || !user.IsActive || user.IsBanned)
             return null;
 
         var (success, _) = await _tokenManagerService.ValidateToken(token, user.UserTokenValidationId);
@@ -579,6 +676,7 @@ public partial class UserManagerService
                 UserId = defaultAdminUser.Id,
             });
             _logger.LogInformation("Default admin user already exists. Operator privileges granted.");
+            return;
         }
 
         var defaultAdminPassword = _configuration.GetValue<string>("DefaultAdminUserPassword") ?? DefaultAdminPassword;

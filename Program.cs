@@ -39,6 +39,7 @@ builder.Services.AddHangfire(configuration =>
 builder.Services.AddHangfireServer();
 
 builder.Services.AddControllers();
+builder.Services.AddHttpClient();
 builder.Services.DIAutowire();
 
 builder.Services.AddHttpContextAccessor();
@@ -56,18 +57,18 @@ if (builder.Configuration.GetValue<bool>("EnableSwagger"))
 
 app.UseHttpsRedirection();
 
-app.UseMiddleware<SecurityMiddleware>();
-
-app.MapControllers();
-
-app.UseHangfireDashboard();
-
 app.UseCors(policyBuilder =>
 {
     policyBuilder.AllowAnyOrigin()
         .AllowAnyMethod()
         .AllowAnyHeader();
 });
+
+app.UseMiddleware<SecurityMiddleware>();
+
+app.MapControllers();
+
+app.UseHangfireDashboard();
 
 await app.Services.LaunchAutorun();
 

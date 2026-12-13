@@ -46,6 +46,22 @@ public class User : IRepositable, IDto<UserDto>
     public bool IsActive { get; set; }
 
     /// <summary>
+    /// Gets or sets a value indicating whether the user account is banned.
+    /// </summary>
+    public bool IsBanned { get; set; }
+
+    /// <summary>
+    /// Gets or sets an optional reason explaining why the user was banned.
+    /// </summary>
+    [MaxLength(512)]
+    public string? BanReason { get; set; }
+
+    /// <summary>
+    /// Gets or sets the UTC timestamp when the user was banned, if applicable.
+    /// </summary>
+    public DateTime? BannedAt { get; set; }
+
+    /// <summary>
     /// If not null, indicates that this user has operator privileges in the application.
     /// </summary>
     public Op? Op { get; set; }
@@ -66,7 +82,11 @@ public class User : IRepositable, IDto<UserDto>
             Id = Id.ToString(),
             Username = Username,
             Email = Email,
+            DateJoined = DateJoined,
             IsActive = IsActive,
+            IsBanned = IsBanned,
+            BanReason = BanReason,
+            BannedAt = BannedAt,
             IsOp = Op != null
         };
     }

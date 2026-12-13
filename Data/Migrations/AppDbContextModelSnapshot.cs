@@ -113,6 +113,13 @@ namespace HireMe.Data.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("uuid");
 
+                    b.Property<string>("BanReason")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
+                    b.Property<DateTime?>("BannedAt")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<DateTime>("DateJoined")
                         .HasColumnType("timestamp with time zone");
 
@@ -122,6 +129,9 @@ namespace HireMe.Data.Migrations
                         .HasColumnType("character varying(256)");
 
                     b.Property<bool>("IsActive")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("IsBanned")
                         .HasColumnType("boolean");
 
                     b.Property<string>("Password")

@@ -8,7 +8,15 @@ public class UserDto
 
     public string Email { get; set; } = string.Empty;
 
+    public DateTime DateJoined { get; set; }
+
     public bool IsActive { get; set; }
+
+    public bool IsBanned { get; set; }
+
+    public string? BanReason { get; set; }
+
+    public DateTime? BannedAt { get; set; }
 
     public bool IsOp { get; set; }
 }
