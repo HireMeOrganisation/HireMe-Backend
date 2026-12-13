@@ -1,3 +1,4 @@
+using System.Globalization;
 using HireMe.Attributes;
 using HireMe.Services.Ai;
 using HireMe.Services.Configurator;
@@ -25,7 +26,8 @@ public class AdminConfigController : ControllerBase
         bool EnableUserRegistration,
         bool EnableUserLogin,
         bool EnableTurnstile,
-        bool EnablePasswordReset);
+        bool EnablePasswordReset,
+        int MaxProfileImportFileSizeMb);
 
     public record AiSlotConfigDto(
         AiSlot Slot,
@@ -58,7 +60,9 @@ public class AdminConfigController : ControllerBase
                 EnableUserRegistration: await _configuratorService.IsTruthy(DefinedSettings.EnableUserRegistration),
                 EnableUserLogin: await _configuratorService.IsTruthy(DefinedSettings.EnableUserLogin),
                 EnableTurnstile: await _configuratorService.IsTruthy(DefinedSettings.EnableTurnstile),
-                EnablePasswordReset: await _configuratorService.IsTruthy(DefinedSettings.EnablePasswordReset)),
+                EnablePasswordReset: await _configuratorService.IsTruthy(DefinedSettings.EnablePasswordReset),
+                MaxProfileImportFileSizeMb: Math.Max(
+                    await _configuratorService.GetInt(DefinedSettings.MaxProfileImportFileSizeMb, 25), 0)),
             HeavyAi: ToDto(heavy),
             WorkhorseAi: ToDto(workhorse));
 
@@ -69,12 +73,14 @@ public class AdminConfigController : ControllerBase
     [ProducesResponseType(typeof(AuthConfigDto), StatusCodes.Status200OK)]
     public async Task<IActionResult> UpdateAuth([FromBody] AuthConfigDto request)
     {
+        var normalizedMb = Math.Max(request.MaxProfileImportFileSizeMb, 0);
         await _configuratorService.Set(DefinedSettings.EnableUserRegistration, request.EnableUserRegistration ? "true" : "false");
         await _configuratorService.Set(DefinedSettings.EnableUserLogin, request.EnableUserLogin ? "true" : "false");
         await _configuratorService.Set(DefinedSettings.EnableTurnstile, request.EnableTurnstile ? "true" : "false");
         await _configuratorService.Set(DefinedSettings.EnablePasswordReset, request.EnablePasswordReset ? "true" : "false");
+        await _configuratorService.Set(DefinedSettings.MaxProfileImportFileSizeMb, normalizedMb.ToString(CultureInfo.InvariantCulture));
 
-        return Ok(request);
+        return Ok(request with { MaxProfileImportFileSizeMb = normalizedMb });
     }
 
     public record UpdateAiSlotRequest(

@@ -95,7 +95,8 @@ public class AuthController : ControllerBase
         bool EnableUserRegistration,
         bool EnableUserLogin,
         bool EnableTurnstile,
-        bool EnablePasswordReset);
+        bool EnablePasswordReset,
+        int MaxProfileImportFileSizeMb);
 
     [HttpGet]
     [AllowAnonymous]
@@ -106,7 +107,9 @@ public class AuthController : ControllerBase
             EnableUserRegistration: await _configuratorService.IsTruthy(DefinedSettings.EnableUserRegistration),
             EnableUserLogin: await _configuratorService.IsTruthy(DefinedSettings.EnableUserLogin),
             EnableTurnstile: await _configuratorService.IsTruthy(DefinedSettings.EnableTurnstile),
-            EnablePasswordReset: await _configuratorService.IsTruthy(DefinedSettings.EnablePasswordReset)
+            EnablePasswordReset: await _configuratorService.IsTruthy(DefinedSettings.EnablePasswordReset),
+            MaxProfileImportFileSizeMb: Math.Max(
+                await _configuratorService.GetInt(DefinedSettings.MaxProfileImportFileSizeMb, 25), 0)
         );
 
         return Ok(settings);

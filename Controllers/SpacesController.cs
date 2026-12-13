@@ -12,15 +12,18 @@ public class SpacesController : ControllerBase
 {
     private readonly ISpaceService _spaceService;
     private readonly ICvGenerationService _cvGenerationService;
+    private readonly IProfileFileExtractorService _profileFileExtractorService;
     private readonly IRequestDataService _requestDataService;
 
     public SpacesController(
         ISpaceService spaceService,
         ICvGenerationService cvGenerationService,
+        IProfileFileExtractorService profileFileExtractorService,
         IRequestDataService requestDataService)
     {
         _spaceService = spaceService;
         _cvGenerationService = cvGenerationService;
+        _profileFileExtractorService = profileFileExtractorService;
         _requestDataService = requestDataService;
     }
 
@@ -112,6 +115,68 @@ public class SpacesController : ControllerBase
         var (userId, isOp) = GetCurrentUser();
         var (forbidden, notFound, errorMessage, result) =
             await _cvGenerationService.AssistSpaceProfileAsync(spaceId, userId, isOp, request, cancellationToken);
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = errorMessage });
+
+        if (notFound)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = errorMessage });
+
+        if (!string.IsNullOrEmpty(errorMessage) || result is null)
+            return BadRequest(new ProblemDetails { Title = "Error", Detail = errorMessage });
+
+        return Ok(result);
+    }
+
+    [HttpPost("{spaceId:guid}/AiAssistProfileFromFiles")]
+    [Consumes("multipart/form-data")]
+    [DisableRequestSizeLimit]
+    [RequestFormLimits(MultipartBodyLengthLimit = long.MaxValue)]
+    [ProducesResponseType(typeof(AiAssistProfileResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> AiAssistProfileFromFiles(
+        Guid spaceId,
+        [FromForm] List<IFormFile>? files,
+        [FromForm] string? rawCvText,
+        [FromForm] string? desiredStyleNotes,
+        CancellationToken cancellationToken)
+    {
+        var (userId, isOp) = GetCurrentUser();
+
+        var combinedTextParts = new List<string>();
+        if (files is { Count: > 0 })
+        {
+            var (extractOk, extractError, extractedText, _) =
+                await _profileFileExtractorService.ExtractTextFromUploadsAsync(files, cancellationToken);
+
+            if (!extractOk)
+                return BadRequest(new ProblemDetails { Title = "File Import Error", Detail = extractError });
+
+            if (!string.IsNullOrWhiteSpace(extractedText))
+                combinedTextParts.Add(extractedText);
+        }
+
+        if (!string.IsNullOrWhiteSpace(rawCvText))
+            combinedTextParts.Add(rawCvText.Trim());
+
+        var combinedRawText = string.Join("\n\n", combinedTextParts);
+        if (string.IsNullOrWhiteSpace(combinedRawText))
+            return BadRequest(new ProblemDetails
+            {
+                Title = "No content found",
+                Detail = "Upload at least one readable PDF, TXT, or ZIP file, or paste your CV text."
+            });
+
+        var (forbidden, notFound, errorMessage, result) =
+            await _cvGenerationService.AssistSpaceProfileAsync(
+                spaceId,
+                userId,
+                isOp,
+                new AiAssistProfileRequest(combinedRawText, desiredStyleNotes),
+                cancellationToken);
 
         if (forbidden)
             return StatusCode(StatusCodes.Status403Forbidden,

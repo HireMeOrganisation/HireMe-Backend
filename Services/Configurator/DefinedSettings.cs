@@ -6,6 +6,7 @@ public enum DefinedSettings
     EnableUserLogin,
     EnableTurnstile,
     EnablePasswordReset,
+    MaxProfileImportFileSizeMb,
 
     // Heavy AI Model slot (Architect / Strategist)
     HeavyAiProvider,
