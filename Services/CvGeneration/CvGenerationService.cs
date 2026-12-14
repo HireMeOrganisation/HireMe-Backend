@@ -391,7 +391,7 @@ public partial class CvGenerationService
         userPrompt.AppendLine(request.RawCvText.Trim());
 
         var aiResult = await _aiProviderService.CompleteAsync(
-            AiSlot.Heavy,
+            request.ModelSlot,
             new AiCompletionRequest(
                 SystemPrompt: ProfileExtractionSystemPrompt,
                 UserPrompt: userPrompt.ToString(),
@@ -399,7 +399,7 @@ public partial class CvGenerationService
             cancellationToken);
 
         if (!aiResult.Success || string.IsNullOrWhiteSpace(aiResult.Content))
-            return (false, false, aiResult.ErrorMessage ?? "Heavy model failed to parse profile data.", null);
+            return (false, false, aiResult.ErrorMessage ?? $"{request.ModelSlot} model failed to parse profile data.", null);
 
         try
         {
@@ -415,6 +415,8 @@ public partial class CvGenerationService
                 profileData = JsonSerializer.Deserialize<SpaceProfileData>(cleanedJson, JsonOptions)
                               ?? new SpaceProfileData();
 
+            profileData = SpaceService.NormalizeProfilePhones(profileData);
+
             var styleGuidance = root.TryGetProperty("aiStyleGuidance", out var styleProp) &&
                                 styleProp.ValueKind == JsonValueKind.String
                 ? styleProp.GetString() ?? space.AiStyleGuidance
@@ -424,10 +426,170 @@ public partial class CvGenerationService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to deserialize Heavy model profile assist output.");
-            return (false, false, $"Heavy model returned invalid JSON: {ex.Message}", null);
+            _logger.LogWarning(ex, "Failed to deserialize {Slot} model profile assist output.", request.ModelSlot);
+            return (false, false, $"{request.ModelSlot} model returned invalid JSON: {ex.Message}", null);
         }
     }
+
+    /// <summary>
+    /// Interactive chat assistant that can inspect and directly edit a Space's profile data
+    /// using either the Heavy or Workhorse AI slot.
+    /// </summary>
+    public async Task<(bool Forbidden, bool NotFound, string ErrorMessage, AiChatEditProfileResponse? Result)>
+        ChatEditSpaceProfileAsync(
+            Guid spaceId,
+            Guid callerUserId,
+            bool isOp,
+            AiChatEditProfileRequest request,
+            CancellationToken cancellationToken = default)
+    {
+        var level = await _spaceService.GetAccessLevelAsync(spaceId, callerUserId, isOp);
+        if (!SpaceService.CanAccess(level))
+            return (true, false, "You do not have access to this space.", null);
+
+        var spaceExists = await _dbContext.Spaces.AsNoTracking().AnyAsync(s => s.Id == spaceId, cancellationToken);
+        if (!spaceExists)
+            return (false, true, "Space not found.", null);
+
+        if (string.IsNullOrWhiteSpace(request.Message))
+            return (false, false, "Message cannot be empty.", null);
+
+        var currentProfile = SpaceService.NormalizeProfilePhones(request.ProfileData ?? new SpaceProfileData());
+        var currentStatePayload = new
+        {
+            name = request.Name,
+            fullName = request.FullName,
+            description = request.Description ?? string.Empty,
+            contactEmail = request.ContactEmail,
+            aiStyleGuidance = request.AiStyleGuidance,
+            profileData = currentProfile
+        };
+
+        var sb = new StringBuilder();
+        sb.AppendLine("=== CURRENT SPACE PROFILE STATE (JSON) ===");
+        sb.AppendLine(JsonSerializer.Serialize(currentStatePayload, JsonOptions));
+
+        if (request.History is { Count: > 0 })
+        {
+            sb.AppendLine();
+            sb.AppendLine("=== RECENT CONVERSATION HISTORY ===");
+            foreach (var turn in request.History.TakeLast(12))
+            {
+                if (string.IsNullOrWhiteSpace(turn.Content))
+                    continue;
+                var speaker = turn.Role.Equals("assistant", StringComparison.OrdinalIgnoreCase) ? "Assistant" : "User";
+                sb.AppendLine($"{speaker}: {turn.Content.Trim()}");
+            }
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("=== LATEST USER MESSAGE ===");
+        sb.AppendLine(request.Message.Trim());
+
+        var slotConfig = await _aiProviderService.GetSlotConfigAsync(request.ModelSlot);
+        var modelUsed = FormatModelLabel(slotConfig);
+
+        var aiResult = await _aiProviderService.CompleteAsync(
+            request.ModelSlot,
+            new AiCompletionRequest(
+                SystemPrompt: ProfileChatEditSystemPrompt,
+                UserPrompt: sb.ToString(),
+                SessionId: $"hireme-profile-chat-{spaceId:N}"),
+            cancellationToken);
+
+        if (!aiResult.Success || string.IsNullOrWhiteSpace(aiResult.Content))
+            return (false, false, aiResult.ErrorMessage ?? $"{request.ModelSlot} model failed to respond.", null);
+
+        try
+        {
+            var cleanedJson = CleanJsonOutput(aiResult.Content);
+            using var doc = JsonDocument.Parse(cleanedJson);
+            var root = doc.RootElement;
+
+            var reply = root.TryGetProperty("reply", out var replyProp) && replyProp.ValueKind == JsonValueKind.String
+                ? replyProp.GetString() ?? "Done."
+                : "Updated your profile.";
+
+            var didModify = root.TryGetProperty("didModifyData", out var modProp) &&
+                            modProp.ValueKind == JsonValueKind.True;
+
+            var changesSummary = new List<string>();
+            if (root.TryGetProperty("changesSummary", out var summaryProp) &&
+                summaryProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in summaryProp.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(item.GetString()))
+                        changesSummary.Add(item.GetString()!.Trim());
+                }
+            }
+
+            if (!didModify)
+            {
+                return (false, false, string.Empty, new AiChatEditProfileResponse(
+                    Reply: reply,
+                    DidModifyData: false,
+                    ChangesSummary: changesSummary,
+                    ModelUsed: modelUsed,
+                    Name: request.Name,
+                    FullName: request.FullName,
+                    Description: request.Description,
+                    ContactEmail: request.ContactEmail,
+                    ProfileData: currentProfile,
+                    AiStyleGuidance: request.AiStyleGuidance));
+            }
+
+            var updatedName = GetOptionalString(root, "name") ?? request.Name;
+            var updatedFullName = GetOptionalString(root, "fullName") ?? request.FullName;
+            var updatedDescription = root.TryGetProperty("description", out var descProp)
+                ? (descProp.ValueKind == JsonValueKind.Null ? null : descProp.GetString())
+                : request.Description;
+            var updatedEmail = GetOptionalString(root, "contactEmail") ?? request.ContactEmail;
+            var updatedGuidance = GetOptionalString(root, "aiStyleGuidance") ?? request.AiStyleGuidance;
+
+            SpaceProfileData updatedProfile = currentProfile;
+            if (root.TryGetProperty("profileData", out var profileProp) &&
+                profileProp.ValueKind == JsonValueKind.Object)
+            {
+                updatedProfile = JsonSerializer.Deserialize<SpaceProfileData>(profileProp.GetRawText(), JsonOptions)
+                                 ?? currentProfile;
+            }
+
+            updatedProfile = SpaceService.NormalizeProfilePhones(updatedProfile);
+
+            return (false, false, string.Empty, new AiChatEditProfileResponse(
+                Reply: reply,
+                DidModifyData: true,
+                ChangesSummary: changesSummary,
+                ModelUsed: modelUsed,
+                Name: updatedName,
+                FullName: updatedFullName,
+                Description: updatedDescription,
+                ContactEmail: updatedEmail,
+                ProfileData: updatedProfile,
+                AiStyleGuidance: updatedGuidance));
+        }
+        catch (JsonException)
+        {
+            // Graceful fallback if the model answered conversationally without JSON wrapper.
+            return (false, false, string.Empty, new AiChatEditProfileResponse(
+                Reply: aiResult.Content.Trim(),
+                DidModifyData: false,
+                ChangesSummary: [],
+                ModelUsed: modelUsed,
+                Name: request.Name,
+                FullName: request.FullName,
+                Description: request.Description,
+                ContactEmail: request.ContactEmail,
+                ProfileData: currentProfile,
+                AiStyleGuidance: request.AiStyleGuidance));
+        }
+    }
+
+    private static string? GetOptionalString(JsonElement root, string propertyName) =>
+        root.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString()
+            : null;
 
     private static string BuildHeavyArchitectPrompt(
         Space space,
@@ -554,7 +716,7 @@ public partial class CvGenerationService
           "contact": {
             "fullName": "string",
             "email": "string",
-            "phone": "string",
+            "phones": ["string"],
             "location": "string",
             "website": "string",
             "linkedIn": "string",
@@ -624,7 +786,7 @@ public partial class CvGenerationService
         {
           "profileData": {
             "headline": "string",
-            "phone": "string",
+            "phones": ["string"],
             "location": "string",
             "website": "string",
             "linkedIn": "string",
@@ -670,6 +832,74 @@ public partial class CvGenerationService
             "additionalNotes": "string"
           },
           "aiStyleGuidance": "Concise visual layout, tone, and emphasis guidance for future CV generations"
+        }
+        """;
+
+    private const string ProfileChatEditSystemPrompt = """
+        You are an interactive AI profile editor for HireMe! helping a user inspect, refine, and edit their Space (candidate profile) data.
+        You receive the current Space state in JSON, recent chat history, and the user's latest message.
+
+        RULES:
+        1. If the user asks to add, edit, rewrite, reorganize, or delete any part of their Space data (basics, phones, links, summary, experience, education, skills, projects, languages, certifications, additionalNotes, or aiStyleGuidance), set "didModifyData": true and return the COMPLETE updated fields preserving all untouched existing entries accurately!
+        2. NEVER invent fake employers, degrees, dates, or credentials. Only add facts the user gave you or improve phrasing/structure of existing facts.
+        3. If the user is only asking a question or asking for feedback without requesting edits, set "didModifyData": false and answer helpfully in "reply".
+        4. Respond with ONLY valid JSON matching this schema:
+        {
+          "reply": "Clear, concise conversational response explaining what you did or answering their question",
+          "didModifyData": true,
+          "changesSummary": ["Short bullet of each change made"],
+          "name": "string",
+          "fullName": "string",
+          "description": "string or null",
+          "contactEmail": "string",
+          "aiStyleGuidance": "string",
+          "profileData": {
+            "headline": "string",
+            "phones": ["string"],
+            "location": "string",
+            "website": "string",
+            "linkedIn": "string",
+            "gitHub": "string",
+            "summary": "string",
+            "experience": [
+              {
+                "company": "string",
+                "role": "string",
+                "location": "string",
+                "startDate": "string",
+                "endDate": "string",
+                "isCurrent": false,
+                "description": "string",
+                "highlights": ["string"]
+              }
+            ],
+            "education": [
+              {
+                "institution": "string",
+                "degree": "string",
+                "fieldOfStudy": "string",
+                "startDate": "string",
+                "endDate": "string",
+                "details": "string"
+              }
+            ],
+            "skills": ["string"],
+            "projects": [
+              {
+                "name": "string",
+                "url": "string",
+                "technologies": "string",
+                "description": "string"
+              }
+            ],
+            "languages": [
+              { "name": "string", "proficiency": "string" }
+            ],
+            "certifications": [
+              { "name": "string", "issuer": "string", "date": "string" }
+            ],
+            "additionalNotes": "string"
+          }
         }
         """;
 

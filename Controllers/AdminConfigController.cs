@@ -27,6 +27,7 @@ public class AdminConfigController : ControllerBase
         bool EnableUserLogin,
         bool EnableTurnstile,
         bool EnablePasswordReset,
+        bool EnableDirectAiProfileChat,
         int MaxProfileImportFileSizeMb);
 
     public record AiSlotConfigDto(
@@ -61,6 +62,7 @@ public class AdminConfigController : ControllerBase
                 EnableUserLogin: await _configuratorService.IsTruthy(DefinedSettings.EnableUserLogin),
                 EnableTurnstile: await _configuratorService.IsTruthy(DefinedSettings.EnableTurnstile),
                 EnablePasswordReset: await _configuratorService.IsTruthy(DefinedSettings.EnablePasswordReset),
+                EnableDirectAiProfileChat: await _configuratorService.IsTruthy(DefinedSettings.EnableDirectAiProfileChat),
                 MaxProfileImportFileSizeMb: Math.Max(
                     await _configuratorService.GetInt(DefinedSettings.MaxProfileImportFileSizeMb, 25), 0)),
             HeavyAi: ToDto(heavy),
@@ -78,6 +80,7 @@ public class AdminConfigController : ControllerBase
         await _configuratorService.Set(DefinedSettings.EnableUserLogin, request.EnableUserLogin ? "true" : "false");
         await _configuratorService.Set(DefinedSettings.EnableTurnstile, request.EnableTurnstile ? "true" : "false");
         await _configuratorService.Set(DefinedSettings.EnablePasswordReset, request.EnablePasswordReset ? "true" : "false");
+        await _configuratorService.Set(DefinedSettings.EnableDirectAiProfileChat, request.EnableDirectAiProfileChat ? "true" : "false");
         await _configuratorService.Set(DefinedSettings.MaxProfileImportFileSizeMb, normalizedMb.ToString(CultureInfo.InvariantCulture));
 
         return Ok(request with { MaxProfileImportFileSizeMb = normalizedMb });

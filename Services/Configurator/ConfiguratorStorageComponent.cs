@@ -36,6 +36,7 @@ public partial class ConfiguratorStorageComponent
             { DefinedSettings.EnableUserLogin, "true" },
             { DefinedSettings.EnableTurnstile, "true" },
             { DefinedSettings.EnablePasswordReset, "true" },
+            { DefinedSettings.EnableDirectAiProfileChat, "true" },
             { DefinedSettings.MaxProfileImportFileSizeMb, "25" },
 
             // Heavy AI defaults

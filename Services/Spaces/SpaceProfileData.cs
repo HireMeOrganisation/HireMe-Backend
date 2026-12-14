@@ -4,6 +4,7 @@ public class SpaceProfileData
 {
     public string Headline { get; set; } = string.Empty;
     public string Phone { get; set; } = string.Empty;
+    public List<string> Phones { get; set; } = [];
     public string Location { get; set; } = string.Empty;
     public string Website { get; set; } = string.Empty;
     public string LinkedIn { get; set; } = string.Empty;

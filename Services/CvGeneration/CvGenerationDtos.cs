@@ -1,4 +1,5 @@
 using HireMe.Data.Entities;
+using HireMe.Services.Ai;
 using HireMe.Services.Spaces;
 
 namespace HireMe.Services.CvGeneration;
@@ -37,6 +38,34 @@ public record GeneratedCvDetailDto(
 
 public record EnqueueCvGenerationRequest(string? CustomInstructions = null);
 
-public record AiAssistProfileRequest(string RawCvText, string? DesiredStyleNotes = null);
+public record AiAssistProfileRequest(
+    string RawCvText,
+    string? DesiredStyleNotes = null,
+    AiSlot ModelSlot = AiSlot.Heavy);
 
 public record AiAssistProfileResponse(SpaceProfileData ProfileData, string AiStyleGuidance);
+
+public record ProfileChatTurnDto(string Role, string Content);
+
+public record AiChatEditProfileRequest(
+    AiSlot ModelSlot,
+    string Message,
+    List<ProfileChatTurnDto>? History,
+    string Name,
+    string FullName,
+    string? Description,
+    string ContactEmail,
+    SpaceProfileData ProfileData,
+    string AiStyleGuidance);
+
+public record AiChatEditProfileResponse(
+    string Reply,
+    bool DidModifyData,
+    List<string> ChangesSummary,
+    string ModelUsed,
+    string Name,
+    string FullName,
+    string? Description,
+    string ContactEmail,
+    SpaceProfileData ProfileData,
+    string AiStyleGuidance);

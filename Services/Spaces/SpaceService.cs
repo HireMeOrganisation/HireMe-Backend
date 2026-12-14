@@ -194,11 +194,13 @@ public partial class SpaceService
         if (fullName.Length < 2)
             return (true, false, "Full name must be at least 2 characters.", null);
 
+        var normalizedProfile = NormalizeProfilePhones(request.ProfileData ?? new SpaceProfileData());
+
         space.Name = name;
         space.FullName = fullName;
         space.Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim();
         space.ContactEmail = request.ContactEmail.Trim();
-        space.ProfileDataJson = JsonSerializer.Serialize(request.ProfileData ?? new SpaceProfileData(), ProfileJsonOptions);
+        space.ProfileDataJson = JsonSerializer.Serialize(normalizedProfile, ProfileJsonOptions);
         space.AiStyleGuidance = request.AiStyleGuidance?.Trim() ?? string.Empty;
         space.UpdatedAt = DateTime.UtcNow;
 
@@ -420,6 +422,8 @@ public partial class SpaceService
             profileData = new SpaceProfileData();
         }
 
+        profileData = NormalizeProfilePhones(profileData);
+
         return new SpaceDetailDto(
             Id: space.Id,
             Name: space.Name,
@@ -438,6 +442,22 @@ public partial class SpaceService
             AiStyleGuidance: space.AiStyleGuidance,
             CreatedAt: space.CreatedAt,
             UpdatedAt: space.UpdatedAt);
+    }
+
+    public static SpaceProfileData NormalizeProfilePhones(SpaceProfileData profile)
+    {
+        var phones = (profile.Phones ?? [])
+            .Select(p => p?.Trim() ?? string.Empty)
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (phones.Count == 0 && !string.IsNullOrWhiteSpace(profile.Phone))
+            phones.Add(profile.Phone.Trim());
+
+        profile.Phones = phones;
+        profile.Phone = phones.FirstOrDefault() ?? string.Empty;
+        return profile;
     }
 
     private static SpaceAccessDto ToAccessDto(Space space, SpaceAccessLevel role) => new(

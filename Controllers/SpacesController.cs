@@ -1,4 +1,6 @@
 using HireMe.Attributes;
+using HireMe.Services.Ai;
+using HireMe.Services.Configurator;
 using HireMe.Services.CvGeneration;
 using HireMe.Services.RequestData;
 using HireMe.Services.Spaces;
@@ -13,17 +15,20 @@ public class SpacesController : ControllerBase
     private readonly ISpaceService _spaceService;
     private readonly ICvGenerationService _cvGenerationService;
     private readonly IProfileFileExtractorService _profileFileExtractorService;
+    private readonly IConfiguratorService _configuratorService;
     private readonly IRequestDataService _requestDataService;
 
     public SpacesController(
         ISpaceService spaceService,
         ICvGenerationService cvGenerationService,
         IProfileFileExtractorService profileFileExtractorService,
+        IConfiguratorService configuratorService,
         IRequestDataService requestDataService)
     {
         _spaceService = spaceService;
         _cvGenerationService = cvGenerationService;
         _profileFileExtractorService = profileFileExtractorService;
+        _configuratorService = configuratorService;
         _requestDataService = requestDataService;
     }
 
@@ -142,7 +147,8 @@ public class SpacesController : ControllerBase
         [FromForm] List<IFormFile>? files,
         [FromForm] string? rawCvText,
         [FromForm] string? desiredStyleNotes,
-        CancellationToken cancellationToken)
+        [FromForm] AiSlot modelSlot = AiSlot.Heavy,
+        CancellationToken cancellationToken = default)
     {
         var (userId, isOp) = GetCurrentUser();
 
@@ -175,8 +181,43 @@ public class SpacesController : ControllerBase
                 spaceId,
                 userId,
                 isOp,
-                new AiAssistProfileRequest(combinedRawText, desiredStyleNotes),
+                new AiAssistProfileRequest(combinedRawText, desiredStyleNotes, modelSlot),
                 cancellationToken);
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = errorMessage });
+
+        if (notFound)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = errorMessage });
+
+        if (!string.IsNullOrEmpty(errorMessage) || result is null)
+            return BadRequest(new ProblemDetails { Title = "Error", Detail = errorMessage });
+
+        return Ok(result);
+    }
+
+    [HttpPost("{spaceId:guid}/AiChatEditProfile")]
+    [ProducesResponseType(typeof(AiChatEditProfileResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> AiChatEditProfile(
+        Guid spaceId,
+        [FromBody] AiChatEditProfileRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!await _configuratorService.IsTruthy(DefinedSettings.EnableDirectAiProfileChat))
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails
+                {
+                    Title = "Feature Disabled",
+                    Detail = "Direct AI profile chat is currently disabled."
+                });
+
+        var (userId, isOp) = GetCurrentUser();
+        var (forbidden, notFound, errorMessage, result) =
+            await _cvGenerationService.ChatEditSpaceProfileAsync(spaceId, userId, isOp, request, cancellationToken);
 
         if (forbidden)
             return StatusCode(StatusCodes.Status403Forbidden,

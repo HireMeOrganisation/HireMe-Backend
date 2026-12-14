@@ -130,6 +130,9 @@ public partial class InboundEmailService
 
         using var imap = new ImapClient();
         imap.Timeout = 20_000;
+        // Let's Encrypt / Alwaysdata certs often omit OCSP responders, causing macOS/Linux CRL checks to fail
+        // with "An incomplete certificate revocation check occurred". Full TLS chain & hostname validation still runs.
+        imap.CheckCertificateRevocation = _configuration.GetValue("Email:ImapCheckCertificateRevocation", false);
 
         try
         {

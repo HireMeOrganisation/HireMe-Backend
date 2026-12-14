@@ -96,6 +96,7 @@ public class AuthController : ControllerBase
         bool EnableUserLogin,
         bool EnableTurnstile,
         bool EnablePasswordReset,
+        bool EnableDirectAiProfileChat,
         int MaxProfileImportFileSizeMb);
 
     [HttpGet]
@@ -108,6 +109,7 @@ public class AuthController : ControllerBase
             EnableUserLogin: await _configuratorService.IsTruthy(DefinedSettings.EnableUserLogin),
             EnableTurnstile: await _configuratorService.IsTruthy(DefinedSettings.EnableTurnstile),
             EnablePasswordReset: await _configuratorService.IsTruthy(DefinedSettings.EnablePasswordReset),
+            EnableDirectAiProfileChat: await _configuratorService.IsTruthy(DefinedSettings.EnableDirectAiProfileChat),
             MaxProfileImportFileSizeMb: Math.Max(
                 await _configuratorService.GetInt(DefinedSettings.MaxProfileImportFileSizeMb, 25), 0)
         );
