@@ -1,5 +1,9 @@
 # HireMe! — Backend API
 
+<p align="left">
+  <img src="Assets/logo.png" alt="HireMe! app icon" width="160">
+</p>
+
 **HireMe!** is a self-hosted CV application automation platform. This repository contains the **.NET 10 Web API** backend that powers candidate **Spaces**, **CV Tracker**, a **two-tier AI CV generation pipeline** (Heavy + Workhorse models, plus fast Workhorse-only mode), **AI job listing extraction** (from URLs, screenshots, and documents), **agentic OpenCode Go tool calling**, **Playwright A4 PDF rendering**, and **IMAP-based Space Mailboxes** orchestrated with **Hangfire** and **PostgreSQL**.
 
 ---
