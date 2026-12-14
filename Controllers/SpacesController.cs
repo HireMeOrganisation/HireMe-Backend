@@ -153,23 +153,30 @@ public class SpacesController : ControllerBase
         var (userId, isOp) = GetCurrentUser();
 
         var combinedTextParts = new List<string>();
+        var virtualDocuments = new List<ExtractedVirtualDocument>();
         if (files is { Count: > 0 })
         {
-            var (extractOk, extractError, extractedText, _) =
-                await _profileFileExtractorService.ExtractTextFromUploadsAsync(files, cancellationToken);
+            var (extractOk, extractError, docs) =
+                await _profileFileExtractorService.ExtractDocumentsFromUploadsAsync(files, cancellationToken);
 
             if (!extractOk)
                 return BadRequest(new ProblemDetails { Title = "File Import Error", Detail = extractError });
 
-            if (!string.IsNullOrWhiteSpace(extractedText))
-                combinedTextParts.Add(extractedText);
+            virtualDocuments.AddRange(docs);
+            var excerpt = ProfileFileExtractorService.BuildCombinedExcerpt(docs);
+            if (!string.IsNullOrWhiteSpace(excerpt))
+                combinedTextParts.Add(excerpt);
         }
 
         if (!string.IsNullOrWhiteSpace(rawCvText))
-            combinedTextParts.Add(rawCvText.Trim());
+        {
+            var trimmedRaw = rawCvText.Trim();
+            combinedTextParts.Add(trimmedRaw);
+            virtualDocuments.Add(new ExtractedVirtualDocument("pasted_notes.txt", "txt", [], trimmedRaw));
+        }
 
         var combinedRawText = string.Join("\n\n", combinedTextParts);
-        if (string.IsNullOrWhiteSpace(combinedRawText))
+        if (string.IsNullOrWhiteSpace(combinedRawText) && virtualDocuments.Count == 0)
             return BadRequest(new ProblemDetails
             {
                 Title = "No content found",
@@ -182,7 +189,8 @@ public class SpacesController : ControllerBase
                 userId,
                 isOp,
                 new AiAssistProfileRequest(combinedRawText, desiredStyleNotes, modelSlot),
-                cancellationToken);
+                cancellationToken,
+                virtualDocuments);
 
         if (forbidden)
             return StatusCode(StatusCodes.Status403Forbidden,

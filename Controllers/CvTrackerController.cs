@@ -1,4 +1,6 @@
 using HireMe.Data.Entities;
+using HireMe.Services.Ai;
+using HireMe.Services.Configurator;
 using HireMe.Services.CvGeneration;
 using HireMe.Services.CvTracker;
 using HireMe.Services.RequestData;
@@ -10,17 +12,33 @@ namespace HireMe.Controllers;
 [Route("Spaces/{spaceId:guid}/CvTracker")]
 public class CvTrackerController : ControllerBase
 {
+    private static readonly HashSet<string> SupportedImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png", ".jpg", ".jpeg", ".webp", ".gif"
+    };
+
+    private static readonly HashSet<string> SupportedDocExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".pdf", ".txt", ".zip"
+    };
+
     private readonly ICvTrackerService _cvTrackerService;
     private readonly ICvGenerationService _cvGenerationService;
+    private readonly IProfileFileExtractorService _profileFileExtractorService;
+    private readonly IConfiguratorService _configuratorService;
     private readonly IRequestDataService _requestDataService;
 
     public CvTrackerController(
         ICvTrackerService cvTrackerService,
         ICvGenerationService cvGenerationService,
+        IProfileFileExtractorService profileFileExtractorService,
+        IConfiguratorService configuratorService,
         IRequestDataService requestDataService)
     {
         _cvTrackerService = cvTrackerService;
         _cvGenerationService = cvGenerationService;
+        _profileFileExtractorService = profileFileExtractorService;
+        _configuratorService = configuratorService;
         _requestDataService = requestDataService;
     }
 
@@ -80,6 +98,137 @@ public class CvTrackerController : ControllerBase
             return BadRequest(new ProblemDetails { Title = "Error", Detail = errorMessage });
 
         return Ok(application);
+    }
+
+    [HttpPost("AiExtractListing")]
+    [Consumes("multipart/form-data")]
+    [DisableRequestSizeLimit]
+    [RequestFormLimits(MultipartBodyLengthLimit = long.MaxValue)]
+    [ProducesResponseType(typeof(AiExtractListingResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> AiExtractListing(
+        Guid spaceId,
+        [FromForm] string? url = null,
+        [FromForm] string? rawText = null,
+        [FromForm] List<IFormFile>? files = null,
+        [FromForm] AiSlot modelSlot = AiSlot.Heavy,
+        CancellationToken cancellationToken = default)
+    {
+        var (userId, isOp) = GetCurrentUser();
+
+        var maxMb = await _configuratorService.GetInt(DefinedSettings.MaxProfileImportFileSizeMb, 25);
+        long? maxBytes = maxMb > 0 ? maxMb * 1024L * 1024L : null;
+
+        var screenshots = new List<AiImageAttachment>();
+        var docFiles = new List<IFormFile>();
+
+        if (files is { Count: > 0 })
+        {
+            foreach (var file in files)
+            {
+                if (file.Length == 0)
+                    continue;
+
+                if (maxBytes.HasValue && file.Length > maxBytes.Value)
+                {
+                    return BadRequest(new ProblemDetails
+                    {
+                        Title = "File Too Large",
+                        Detail = $"File '{file.FileName}' exceeds the configured {maxMb} MB limit."
+                    });
+                }
+
+                var ext = Path.GetExtension(file.FileName);
+                var isImage = SupportedImageExtensions.Contains(ext) ||
+                              (file.ContentType?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) ?? false);
+
+                if (isImage)
+                {
+                    await using var ms = new MemoryStream();
+                    await file.CopyToAsync(ms, cancellationToken);
+                    var mime = ResolveImageContentType(ext, file.ContentType);
+                    screenshots.Add(new AiImageAttachment(file.FileName, mime, ms.ToArray()));
+                }
+                else if (SupportedDocExtensions.Contains(ext))
+                {
+                    docFiles.Add(file);
+                }
+                else
+                {
+                    return BadRequest(new ProblemDetails
+                    {
+                        Title = "Unsupported File",
+                        Detail = $"Unsupported file '{file.FileName}'. Upload screenshots (PNG, JPG, WEBP, GIF) or PDF/TXT/ZIP files."
+                    });
+                }
+            }
+        }
+
+        var combinedTextParts = new List<string>();
+        var virtualDocuments = new List<ExtractedVirtualDocument>();
+        if (docFiles.Count > 0)
+        {
+            var (extractOk, extractError, docs) =
+                await _profileFileExtractorService.ExtractDocumentsFromUploadsAsync(docFiles, cancellationToken);
+
+            if (!extractOk)
+                return BadRequest(new ProblemDetails { Title = "File Import Error", Detail = extractError });
+
+            virtualDocuments.AddRange(docs);
+            var excerpt = ProfileFileExtractorService.BuildCombinedExcerpt(docs);
+            if (!string.IsNullOrWhiteSpace(excerpt))
+                combinedTextParts.Add(excerpt);
+        }
+
+        if (!string.IsNullOrWhiteSpace(rawText))
+        {
+            var trimmedRaw = rawText.Trim();
+            combinedTextParts.Add(trimmedRaw);
+            virtualDocuments.Add(new ExtractedVirtualDocument("pasted_listing.txt", "txt", [], trimmedRaw));
+        }
+
+        var combinedRawText = combinedTextParts.Count > 0 ? string.Join("\n\n", combinedTextParts) : null;
+
+        var (forbidden, notFound, errorMessage, result) =
+            await _cvGenerationService.ExtractJobListingAsync(
+                spaceId,
+                userId,
+                isOp,
+                url,
+                combinedRawText,
+                screenshots,
+                modelSlot,
+                cancellationToken,
+                virtualDocuments);
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = errorMessage });
+
+        if (notFound)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = errorMessage });
+
+        if (!string.IsNullOrEmpty(errorMessage) || result is null)
+            return BadRequest(new ProblemDetails { Title = "Extraction Failed", Detail = errorMessage });
+
+        return Ok(result);
+    }
+
+    private static string ResolveImageContentType(string ext, string? reportedContentType)
+    {
+        if (!string.IsNullOrWhiteSpace(reportedContentType) &&
+            reportedContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+            return reportedContentType;
+
+        return ext.ToLowerInvariant() switch
+        {
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".webp" => "image/webp",
+            ".gif" => "image/gif",
+            _ => "image/png"
+        };
     }
 
     [HttpPut("{applicationId:guid}")]
@@ -202,7 +351,12 @@ public class CvTrackerController : ControllerBase
     {
         var (userId, isOp) = GetCurrentUser();
         var (forbidden, appNotFound, cv) = await _cvGenerationService.EnqueueGenerationAsync(
-            spaceId, applicationId, userId, isOp, request?.CustomInstructions);
+            spaceId,
+            applicationId,
+            userId,
+            isOp,
+            request?.CustomInstructions,
+            request?.UseWorkhorseOnly ?? false);
 
         if (forbidden)
             return StatusCode(StatusCodes.Status403Forbidden,

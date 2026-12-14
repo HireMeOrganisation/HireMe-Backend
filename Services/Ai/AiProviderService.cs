@@ -163,7 +163,7 @@ public partial class AiProviderService
         CancellationToken cancellationToken = default)
     {
         var response = await CompleteWithConfigAsync(
-            config with { MaxTokens = Math.Min(config.MaxTokens, 512), TimeoutSeconds = Math.Min(config.TimeoutSeconds, 60) },
+            config with { MaxTokens = Math.Min(config.MaxTokens, 2048), TimeoutSeconds = Math.Min(config.TimeoutSeconds, 60) },
             new AiCompletionRequest(
                 SystemPrompt: "You are a connectivity probe. Reply briefly.",
                 UserPrompt: "Reply with the single word OK.",
@@ -181,6 +181,7 @@ public partial class AiProviderService
         CancellationToken cancellationToken = default)
     {
         var sw = Stopwatch.StartNew();
+        var toolCallsUsed = new List<string>();
         try
         {
             var content = config.Provider switch
@@ -192,29 +193,32 @@ public partial class AiProviderService
                         config,
                         request,
                         isOpenCodeGo: true,
+                        toolCallsUsed,
                         cancellationToken),
                 AiProviderType.OpenCodeGo => await CompleteViaOpenAiHttpAsync(
                     string.IsNullOrWhiteSpace(config.BaseUrl) ? DefaultOpenCodeGoBaseUrl : config.BaseUrl,
                     config,
                     request,
                     isOpenCodeGo: true,
+                    toolCallsUsed,
                     cancellationToken),
                 _ => await CompleteViaOpenAiHttpAsync(
                     string.IsNullOrWhiteSpace(config.BaseUrl) ? DefaultOpenAiBaseUrl : config.BaseUrl,
                     config,
                     request,
                     isOpenCodeGo: false,
+                    toolCallsUsed,
                     cancellationToken)
             };
 
             sw.Stop();
-            return new AiCompletionResponse(true, content, null, sw.ElapsedMilliseconds);
+            return new AiCompletionResponse(true, content, null, sw.ElapsedMilliseconds, toolCallsUsed);
         }
         catch (Exception ex)
         {
             sw.Stop();
             _logger.LogWarning(ex, "AI completion failed for slot {Slot} ({Provider})", config.Slot, config.Provider);
-            return new AiCompletionResponse(false, string.Empty, ex.Message, sw.ElapsedMilliseconds);
+            return new AiCompletionResponse(false, string.Empty, ex.Message, sw.ElapsedMilliseconds, toolCallsUsed);
         }
     }
 
@@ -284,6 +288,7 @@ public partial class AiProviderService
         AiSlotConfig config,
         AiCompletionRequest request,
         bool isOpenCodeGo,
+        List<string> toolCallsUsed,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(config.Model))
@@ -293,58 +298,252 @@ public partial class AiProviderService
         using var client = _httpClientFactory.CreateClient();
         client.Timeout = TimeSpan.FromSeconds(config.TimeoutSeconds);
 
+        var enableTools = isOpenCodeGo && request.ToolExecutor is { Tools.Count: > 0 };
+        var sessionId = string.IsNullOrWhiteSpace(request.SessionId)
+            ? $"hireme-{Guid.NewGuid():N}"
+            : request.SessionId.Trim();
+
+        var systemPrompt = request.SystemPrompt;
+        if (enableTools && !string.IsNullOrWhiteSpace(systemPrompt))
+        {
+            systemPrompt =
+                $"{systemPrompt}\n\n[AGENTIC TOOLS ENABLED]\nYou have access to virtual tools to read/search attached documents, fetch job URLs, inspect the current Space's profile/applications/emails, and validate JSON/HTML. Use tools whenever helpful across multiple turns before producing your final response.";
+        }
+
         var messages = new List<object>();
-        if (!string.IsNullOrWhiteSpace(request.SystemPrompt))
-            messages.Add(new { role = "system", content = request.SystemPrompt });
-        messages.Add(new { role = "user", content = request.UserPrompt });
+        if (!string.IsNullOrWhiteSpace(systemPrompt))
+            messages.Add(new { role = "system", content = systemPrompt });
 
-        var payload = new Dictionary<string, object>
+        if (request.Images is { Count: > 0 })
         {
-            ["model"] = config.Model,
-            ["messages"] = messages,
-            ["temperature"] = config.Temperature,
-            ["max_tokens"] = config.MaxTokens
-        };
-
-        if (!string.IsNullOrWhiteSpace(config.Effort))
-            payload["reasoning_effort"] = config.Effort.Trim();
-
-        if (!string.IsNullOrWhiteSpace(request.JsonSchema))
-            payload["response_format"] = new { type = "json_object" };
-
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, url)
+            var contentParts = new List<object>
+            {
+                new { type = "text", text = request.UserPrompt }
+            };
+            foreach (var img in request.Images)
+            {
+                var mime = string.IsNullOrWhiteSpace(img.ContentType) ? "image/png" : img.ContentType;
+                contentParts.Add(new
+                {
+                    type = "image_url",
+                    image_url = new { url = $"data:{mime};base64,{Convert.ToBase64String(img.Data)}" }
+                });
+            }
+            messages.Add(new { role = "user", content = contentParts });
+        }
+        else
         {
-            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
-        };
+            messages.Add(new { role = "user", content = request.UserPrompt });
+        }
 
-        ApplyClientHeaders(httpRequest, isOpenCodeGo, request.SessionId);
-        if (!string.IsNullOrWhiteSpace(config.ApiKey))
-            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.ApiKey);
-
-        using var response = await client.SendAsync(httpRequest, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-
-        if (!response.IsSuccessStatusCode)
-            throw new InvalidOperationException($"HTTP {(int)response.StatusCode}: {Truncate(body, 300)}");
-
-        using var doc = JsonDocument.Parse(body);
-        var choices = doc.RootElement.GetProperty("choices");
-        if (choices.GetArrayLength() == 0)
-            throw new InvalidOperationException("Provider returned no choices.");
-
-        var message = choices[0].GetProperty("message");
-        var messageContent = message.TryGetProperty("content", out var contentProp) &&
-                             contentProp.ValueKind == JsonValueKind.String
-            ? contentProp.GetString()
+        var openAiTools = enableTools
+            ? request.ToolExecutor!.Tools.Select(t => new
+            {
+                type = "function",
+                function = new
+                {
+                    name = t.Name,
+                    description = t.Description,
+                    parameters = t.ParametersSchema
+                }
+            }).ToList()
             : null;
 
-        if (!string.IsNullOrWhiteSpace(messageContent))
-            return messageContent;
+        var maxTurns = enableTools ? Math.Clamp(request.MaxToolTurns, 1, 15) : 1;
+        var toolsAllowedThisSession = enableTools;
 
-        // Some reasoning models return reasoning_content if max_tokens was exhausted during thinking.
-        if (message.TryGetProperty("reasoning_content", out var reasoningProp) &&
-            reasoningProp.ValueKind == JsonValueKind.String)
-            return reasoningProp.GetString() ?? string.Empty;
+        for (var turn = 0; turn <= maxTurns; turn++)
+        {
+            var isFinalWrapUp = toolsAllowedThisSession && turn == maxTurns;
+            var sendToolsThisTurn = toolsAllowedThisSession && !isFinalWrapUp;
+
+            var payload = new Dictionary<string, object>
+            {
+                ["model"] = config.Model,
+                ["messages"] = messages,
+                ["temperature"] = config.Temperature,
+                ["max_tokens"] = config.MaxTokens
+            };
+
+            if (!string.IsNullOrWhiteSpace(config.Effort))
+                payload["reasoning_effort"] = config.Effort.Trim();
+
+            if (!string.IsNullOrWhiteSpace(request.JsonSchema) && !sendToolsThisTurn)
+                payload["response_format"] = new { type = "json_object" };
+
+            if (sendToolsThisTurn && openAiTools is not null)
+            {
+                payload["tools"] = openAiTools;
+                payload["tool_choice"] = "auto";
+            }
+
+            using var httpRequest = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+            };
+
+            ApplyClientHeaders(httpRequest, isOpenCodeGo, sessionId);
+            if (!string.IsNullOrWhiteSpace(config.ApiKey))
+                httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.ApiKey);
+
+            using var response = await client.SendAsync(httpRequest, cancellationToken);
+            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+
+            // Graceful fallback if the configured model does not support tool calling on turn 0.
+            if (!response.IsSuccessStatusCode &&
+                turn == 0 &&
+                sendToolsThisTurn &&
+                (int)response.StatusCode == 400 &&
+                (body.Contains("tool", StringComparison.OrdinalIgnoreCase) ||
+                 body.Contains("function", StringComparison.OrdinalIgnoreCase)))
+            {
+                _logger.LogWarning(
+                    "Model {Model} rejected tool definitions on OpenCode Go ({Body}); retrying single-turn without tools.",
+                    config.Model,
+                    Truncate(body, 200));
+                toolsAllowedThisSession = false;
+                maxTurns = 1;
+                turn = -1;
+                continue;
+            }
+
+            if (!response.IsSuccessStatusCode)
+                throw new InvalidOperationException($"HTTP {(int)response.StatusCode}: {Truncate(body, 300)}");
+
+            using var doc = JsonDocument.Parse(body);
+            var choices = doc.RootElement.GetProperty("choices");
+            if (choices.GetArrayLength() == 0)
+                throw new InvalidOperationException("Provider returned no choices.");
+
+            var choice = choices[0];
+            var finishReason = choice.TryGetProperty("finish_reason", out var finishProp) &&
+                               finishProp.ValueKind == JsonValueKind.String
+                ? finishProp.GetString()
+                : null;
+
+            var message = choice.GetProperty("message");
+
+            // Handle multi-turn tool calls when enabled
+            if (sendToolsThisTurn &&
+                message.TryGetProperty("tool_calls", out var toolCallsProp) &&
+                toolCallsProp.ValueKind == JsonValueKind.Array &&
+                toolCallsProp.GetArrayLength() > 0)
+            {
+                var assistantTurn = new Dictionary<string, object?>
+                {
+                    ["role"] = "assistant",
+                    ["content"] = message.TryGetProperty("content", out var assistantContent) &&
+                                  assistantContent.ValueKind != JsonValueKind.Null
+                        ? assistantContent.Clone()
+                        : null,
+                    ["tool_calls"] = toolCallsProp.Clone()
+                };
+
+                if (message.TryGetProperty("reasoning_content", out var rcKeep) &&
+                    rcKeep.ValueKind == JsonValueKind.String)
+                {
+                    assistantTurn["reasoning_content"] = rcKeep.GetString();
+                }
+
+                messages.Add(assistantTurn);
+
+                foreach (var toolCall in toolCallsProp.EnumerateArray())
+                {
+                    var callId = toolCall.TryGetProperty("id", out var idProp) && idProp.ValueKind == JsonValueKind.String
+                        ? idProp.GetString() ?? $"call_{Guid.NewGuid():N}"
+                        : $"call_{Guid.NewGuid():N}";
+
+                    var fnName = string.Empty;
+                    var rawArgs = "{}";
+                    if (toolCall.TryGetProperty("function", out var fnProp) && fnProp.ValueKind == JsonValueKind.Object)
+                    {
+                        if (fnProp.TryGetProperty("name", out var nProp) && nProp.ValueKind == JsonValueKind.String)
+                            fnName = nProp.GetString() ?? string.Empty;
+                        if (fnProp.TryGetProperty("arguments", out var aProp))
+                            rawArgs = aProp.ValueKind == JsonValueKind.String ? aProp.GetString() ?? "{}" : aProp.GetRawText();
+                    }
+
+                    _logger.LogInformation(
+                        "[OpenCodeGo {Slot} Turn {Turn}/{MaxTurns}] Executing virtual tool '{ToolName}'",
+                        config.Slot,
+                        turn + 1,
+                        maxTurns,
+                        fnName);
+
+                    toolCallsUsed.Add(fnName);
+                    var toolOutput = await ExecuteVirtualToolSafelyAsync(
+                        request.ToolExecutor!,
+                        fnName,
+                        rawArgs,
+                        cancellationToken);
+
+                    messages.Add(new
+                    {
+                        role = "tool",
+                        tool_call_id = callId,
+                        content = toolOutput
+                    });
+                }
+
+                if (turn == maxTurns - 1)
+                {
+                    messages.Add(new
+                    {
+                        role = "user",
+                        content = "You have reached the maximum tool-call turns. Now produce your final answer directly based on everything gathered."
+                    });
+                }
+
+                continue;
+            }
+
+            string? messageContent = null;
+            if (message.TryGetProperty("content", out var contentProp))
+            {
+                if (contentProp.ValueKind == JsonValueKind.String)
+                {
+                    messageContent = contentProp.GetString();
+                }
+                else if (contentProp.ValueKind == JsonValueKind.Array)
+                {
+                    var sb = new StringBuilder();
+                    foreach (var part in contentProp.EnumerateArray())
+                    {
+                        if (part.TryGetProperty("text", out var textProp) && textProp.ValueKind == JsonValueKind.String)
+                            sb.Append(textProp.GetString());
+                    }
+                    messageContent = sb.ToString();
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(messageContent))
+                return messageContent;
+
+            // Reasoning models leave `content` empty when max_tokens is exhausted during chain-of-thought.
+            var hasReasoning =
+                (message.TryGetProperty("reasoning_content", out var rcProp) && rcProp.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(rcProp.GetString())) ||
+                (message.TryGetProperty("reasoning", out var rProp) && rProp.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(rProp.GetString()));
+
+            if (hasReasoning)
+            {
+                if (string.Equals(finishReason, "length", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"The {config.Slot} model exhausted its max_tokens limit ({config.MaxTokens}) while reasoning before producing a final response. Increase Max Tokens or lower Reasoning Effort in App Configuration.");
+                }
+
+                throw new InvalidOperationException(
+                    $"The {config.Slot} model returned only reasoning text and no final content. Try lowering Reasoning Effort or increasing Max Tokens in App Configuration.");
+            }
+
+            if (string.Equals(finishReason, "length", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"The {config.Slot} model hit its max_tokens limit ({config.MaxTokens}) with an empty response.");
+            }
+
+            return string.Empty;
+        }
 
         return string.Empty;
     }
@@ -354,6 +553,7 @@ public partial class AiProviderService
         AiSlotConfig config,
         AiCompletionRequest request,
         bool isOpenCodeGo,
+        List<string> toolCallsUsed,
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(config.Model))
@@ -362,6 +562,11 @@ public partial class AiProviderService
         var url = $"{baseUrl.TrimEnd('/')}/messages";
         using var client = _httpClientFactory.CreateClient();
         client.Timeout = TimeSpan.FromSeconds(config.TimeoutSeconds);
+
+        var enableTools = isOpenCodeGo && request.ToolExecutor is { Tools.Count: > 0 };
+        var sessionId = string.IsNullOrWhiteSpace(request.SessionId)
+            ? $"hireme-{Guid.NewGuid():N}"
+            : request.SessionId.Trim();
 
         var effort = config.Effort.Trim().ToLowerInvariant();
         var thinkingBudget = effort switch
@@ -377,64 +582,239 @@ public partial class AiProviderService
             ? Math.Max(config.MaxTokens, thinkingBudget + 1024)
             : config.MaxTokens;
 
-        var payload = new Dictionary<string, object>
+        object userContent;
+        if (request.Images is { Count: > 0 })
         {
-            ["model"] = config.Model,
-            ["max_tokens"] = effectiveMaxTokens,
-            ["messages"] = new[]
+            var blocks = new List<object>();
+            foreach (var img in request.Images)
             {
-                new { role = "user", content = request.UserPrompt }
+                var mime = string.IsNullOrWhiteSpace(img.ContentType) ? "image/png" : img.ContentType;
+                blocks.Add(new
+                {
+                    type = "image",
+                    source = new
+                    {
+                        type = "base64",
+                        media_type = mime,
+                        data = Convert.ToBase64String(img.Data)
+                    }
+                });
             }
-        };
-
-        if (thinkingBudget > 0)
-        {
-            payload["thinking"] = new { type = "enabled", budget_tokens = thinkingBudget };
+            blocks.Add(new { type = "text", text = request.UserPrompt });
+            userContent = blocks;
         }
         else
         {
-            payload["temperature"] = config.Temperature;
-            if (effort == "none")
-                payload["thinking"] = new { type = "disabled" };
+            userContent = request.UserPrompt;
         }
 
-        if (!string.IsNullOrWhiteSpace(request.SystemPrompt))
-            payload["system"] = request.SystemPrompt;
-
-        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, url)
+        var systemPrompt = request.SystemPrompt;
+        if (enableTools && !string.IsNullOrWhiteSpace(systemPrompt))
         {
-            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+            systemPrompt =
+                $"{systemPrompt}\n\n[AGENTIC TOOLS ENABLED]\nYou have access to virtual tools to read/search attached documents, fetch job URLs, inspect the current Space's profile/applications/emails, and validate JSON/HTML. Use tools whenever helpful across multiple turns before producing your final response.";
+        }
+
+        var messages = new List<object>
+        {
+            new { role = "user", content = userContent }
         };
 
-        ApplyClientHeaders(httpRequest, isOpenCodeGo, request.SessionId);
-        httpRequest.Headers.Add("anthropic-version", "2023-06-01");
-        if (!string.IsNullOrWhiteSpace(config.ApiKey))
+        var anthropicTools = enableTools
+            ? request.ToolExecutor!.Tools.Select(t => new
+            {
+                name = t.Name,
+                description = t.Description,
+                input_schema = t.ParametersSchema
+            }).ToList()
+            : null;
+
+        var maxTurns = enableTools ? Math.Clamp(request.MaxToolTurns, 1, 15) : 1;
+        var toolsAllowedThisSession = enableTools;
+
+        for (var turn = 0; turn <= maxTurns; turn++)
         {
-            httpRequest.Headers.Add("x-api-key", config.ApiKey);
-            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.ApiKey);
-        }
+            var isFinalWrapUp = toolsAllowedThisSession && turn == maxTurns;
+            var sendToolsThisTurn = toolsAllowedThisSession && !isFinalWrapUp;
 
-        using var response = await client.SendAsync(httpRequest, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+            var payload = new Dictionary<string, object>
+            {
+                ["model"] = config.Model,
+                ["max_tokens"] = effectiveMaxTokens,
+                ["messages"] = messages
+            };
 
-        if (!response.IsSuccessStatusCode)
-            throw new InvalidOperationException($"HTTP {(int)response.StatusCode}: {Truncate(body, 300)}");
+            if (thinkingBudget > 0)
+            {
+                payload["thinking"] = new { type = "enabled", budget_tokens = thinkingBudget };
+            }
+            else
+            {
+                payload["temperature"] = config.Temperature;
+                if (effort == "none")
+                    payload["thinking"] = new { type = "disabled" };
+            }
 
-        using var doc = JsonDocument.Parse(body);
-        if (doc.RootElement.TryGetProperty("content", out var contentArr) && contentArr.ValueKind == JsonValueKind.Array)
-        {
+            if (!string.IsNullOrWhiteSpace(systemPrompt))
+                payload["system"] = systemPrompt;
+
+            if (sendToolsThisTurn && anthropicTools is not null)
+                payload["tools"] = anthropicTools;
+
+            using var httpRequest = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+            };
+
+            ApplyClientHeaders(httpRequest, isOpenCodeGo, sessionId);
+            httpRequest.Headers.Add("anthropic-version", "2023-06-01");
+            if (!string.IsNullOrWhiteSpace(config.ApiKey))
+            {
+                httpRequest.Headers.Add("x-api-key", config.ApiKey);
+                httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.ApiKey);
+            }
+
+            using var response = await client.SendAsync(httpRequest, cancellationToken);
+            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+
+            if (!response.IsSuccessStatusCode &&
+                turn == 0 &&
+                sendToolsThisTurn &&
+                (int)response.StatusCode == 400 &&
+                body.Contains("tool", StringComparison.OrdinalIgnoreCase))
+            {
+                _logger.LogWarning(
+                    "Anthropic-wire model {Model} rejected tool definitions on OpenCode Go ({Body}); retrying single-turn without tools.",
+                    config.Model,
+                    Truncate(body, 200));
+                toolsAllowedThisSession = false;
+                maxTurns = 1;
+                turn = -1;
+                continue;
+            }
+
+            if (!response.IsSuccessStatusCode)
+                throw new InvalidOperationException($"HTTP {(int)response.StatusCode}: {Truncate(body, 300)}");
+
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("content", out var contentArr) || contentArr.ValueKind != JsonValueKind.Array)
+                return body;
+
             var sb = new StringBuilder();
+            var sawThinking = false;
+            var toolUses = new List<(string Id, string Name, JsonElement Input)>();
+
             foreach (var block in contentArr.EnumerateArray())
             {
                 var blockType = block.TryGetProperty("type", out var typeProp) ? typeProp.GetString() : "text";
-                if (string.Equals(blockType, "text", StringComparison.OrdinalIgnoreCase) &&
-                    block.TryGetProperty("text", out var textProp))
+                if (string.Equals(blockType, "thinking", StringComparison.OrdinalIgnoreCase))
+                {
+                    sawThinking = true;
+                }
+                else if (string.Equals(blockType, "text", StringComparison.OrdinalIgnoreCase) &&
+                         block.TryGetProperty("text", out var textProp))
+                {
                     sb.Append(textProp.GetString());
+                }
+                else if (string.Equals(blockType, "tool_use", StringComparison.OrdinalIgnoreCase))
+                {
+                    var id = block.TryGetProperty("id", out var idProp) ? idProp.GetString() ?? $"toolu_{Guid.NewGuid():N}" : $"toolu_{Guid.NewGuid():N}";
+                    var name = block.TryGetProperty("name", out var nameProp) ? nameProp.GetString() ?? string.Empty : string.Empty;
+                    var input = block.TryGetProperty("input", out var inputProp) ? inputProp.Clone() : JsonDocument.Parse("{}").RootElement.Clone();
+                    toolUses.Add((id, name, input));
+                }
             }
+
+            if (sendToolsThisTurn && toolUses.Count > 0)
+            {
+                messages.Add(new { role = "assistant", content = contentArr.Clone() });
+
+                var resultBlocks = new List<object>();
+                foreach (var (id, name, input) in toolUses)
+                {
+                    _logger.LogInformation(
+                        "[OpenCodeGo Anthropic {Slot} Turn {Turn}/{MaxTurns}] Executing virtual tool '{ToolName}'",
+                        config.Slot,
+                        turn + 1,
+                        maxTurns,
+                        name);
+
+                    toolCallsUsed.Add(name);
+                    var toolOutput = await ExecuteVirtualToolSafelyAsync(
+                        request.ToolExecutor!,
+                        name,
+                        input,
+                        cancellationToken);
+
+                    resultBlocks.Add(new
+                    {
+                        type = "tool_result",
+                        tool_use_id = id,
+                        content = toolOutput
+                    });
+                }
+
+                if (turn == maxTurns - 1)
+                {
+                    resultBlocks.Add(new
+                    {
+                        type = "text",
+                        text = "You have reached the maximum tool-call turns. Now produce your final answer directly based on everything gathered."
+                    });
+                }
+
+                messages.Add(new { role = "user", content = resultBlocks });
+                continue;
+            }
+
+            if (sb.Length == 0 && sawThinking)
+            {
+                throw new InvalidOperationException(
+                    $"The {config.Slot} model spent its token budget ({effectiveMaxTokens} max_tokens) on thinking without producing a final response. Increase Max Tokens or lower Reasoning Effort in App Configuration.");
+            }
+
             return sb.ToString();
         }
 
-        return body;
+        return string.Empty;
+    }
+
+    private async Task<string> ExecuteVirtualToolSafelyAsync(
+        IAiToolExecutor executor,
+        string toolName,
+        string rawJsonArguments,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var argsDoc = JsonDocument.Parse(string.IsNullOrWhiteSpace(rawJsonArguments) ? "{}" : rawJsonArguments);
+            return await ExecuteVirtualToolSafelyAsync(executor, toolName, argsDoc.RootElement, cancellationToken);
+        }
+        catch (JsonException ex)
+        {
+            return JsonSerializer.Serialize(new { error = $"Invalid JSON arguments for tool '{toolName}': {ex.Message}" });
+        }
+    }
+
+    private async Task<string> ExecuteVirtualToolSafelyAsync(
+        IAiToolExecutor executor,
+        string toolName,
+        JsonElement arguments,
+        CancellationToken cancellationToken)
+    {
+        const int maxToolOutputChars = 24_000;
+        try
+        {
+            var output = await executor.ExecuteAsync(toolName, arguments, cancellationToken);
+            if (output.Length > maxToolOutputChars)
+                return output[..maxToolOutputChars] + "\n... [truncated]";
+            return output;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Virtual tool '{ToolName}' threw an exception.", toolName);
+            return JsonSerializer.Serialize(new { error = $"Tool '{toolName}' failed: {ex.Message}" });
+        }
     }
 
     private static void ApplyClientHeaders(HttpRequestMessage httpRequest, bool isOpenCodeGo, string? sessionId)
@@ -531,6 +911,29 @@ public partial class AiProviderService
                 await File.WriteAllTextAsync(schemaFilePath, request.JsonSchema, cancellationToken);
             }
 
+            var savedImagePaths = new List<string>();
+            if (request.Images is { Count: > 0 })
+            {
+                for (var idx = 0; idx < request.Images.Count; idx++)
+                {
+                    var img = request.Images[idx];
+                    var ext = Path.GetExtension(img.FileName);
+                    if (string.IsNullOrWhiteSpace(ext) || ext.Length > 6)
+                    {
+                        ext = img.ContentType.ToLowerInvariant() switch
+                        {
+                            "image/jpeg" => ".jpg",
+                            "image/webp" => ".webp",
+                            "image/gif" => ".gif",
+                            _ => ".png"
+                        };
+                    }
+                    var imgPath = Path.Combine(tempDir, $"attachment_{idx + 1}{ext}");
+                    await File.WriteAllBytesAsync(imgPath, img.Data, cancellationToken);
+                    savedImagePaths.Add(imgPath);
+                }
+            }
+
             using var process = new Process
             {
                 StartInfo = new ProcessStartInfo
@@ -550,6 +953,14 @@ public partial class AiProviderService
             process.StartInfo.ArgumentList.Add("--print-timeout");
             process.StartInfo.ArgumentList.Add($"{config.TimeoutSeconds}s");
 
+            if (savedImagePaths.Count > 0)
+            {
+                process.StartInfo.ArgumentList.Add("--add-dir");
+                process.StartInfo.ArgumentList.Add(tempDir);
+                process.StartInfo.ArgumentList.Add("--mode");
+                process.StartInfo.ArgumentList.Add("auto");
+            }
+
             if (!string.IsNullOrWhiteSpace(config.Model))
             {
                 process.StartInfo.ArgumentList.Add("--model");
@@ -568,9 +979,17 @@ public partial class AiProviderService
                 process.StartInfo.ArgumentList.Add(schemaFilePath);
             }
 
+            var userPromptWithImages = request.UserPrompt;
+            if (savedImagePaths.Count > 0)
+            {
+                var imgList = string.Join("\n", savedImagePaths.Select(p => $"- {p}"));
+                userPromptWithImages =
+                    $"{request.UserPrompt}\n\n[ATTACHED IMAGE FILES]\nInspect every attached image file below using your file reading tool before answering:\n{imgList}";
+            }
+
             var combinedPrompt = string.IsNullOrWhiteSpace(request.SystemPrompt)
-                ? request.UserPrompt
-                : $"[SYSTEM INSTRUCTIONS]\n{request.SystemPrompt}\n\n[USER REQUEST]\n{request.UserPrompt}";
+                ? userPromptWithImages
+                : $"[SYSTEM INSTRUCTIONS]\n{request.SystemPrompt}\n\n[USER REQUEST]\n{userPromptWithImages}";
 
             process.StartInfo.ArgumentList.Add("--print");
             process.StartInfo.ArgumentList.Add(combinedPrompt);

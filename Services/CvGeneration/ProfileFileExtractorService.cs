@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using DIAutowire.Attributes.Implementation;
 using DIAutowire.Attributes.Interface;
+using HireMe.Services.Ai;
 using HireMe.Services.Configurator;
 using UglyToad.PdfPig;
 using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
@@ -11,7 +12,8 @@ using UglyToad.PdfPig.DocumentLayoutAnalysis.TextExtractor;
 namespace HireMe.Services.CvGeneration;
 
 /// <summary>
-/// Safely extracts readable CV/profile text from uploaded PDF, plain-text/Markdown, and ZIP files.
+/// Safely extracts readable CV/profile text and structured per-document/per-page records
+/// from uploaded PDF, plain-text/Markdown, and ZIP files.
 /// </summary>
 [Service]
 [Autowire]
@@ -20,6 +22,7 @@ public partial class ProfileFileExtractorService
     private const int DefaultMaxFileSizeMb = 25;
     private const int MaxZipEntries = 50;
     private const int MaxCombinedChars = 45_000;
+    private const int MaxVirtualDocumentsTotalChars = 500_000;
 
     private static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -42,6 +45,20 @@ public partial class ProfileFileExtractorService
             IReadOnlyList<IFormFile> files,
             CancellationToken cancellationToken = default)
     {
+        var (ok, error, docs) = await ExtractDocumentsFromUploadsAsync(files, cancellationToken);
+        if (!ok)
+            return (false, error, string.Empty, []);
+
+        var processedFiles = docs.Select(d => d.Name).ToList();
+        var combined = BuildCombinedExcerpt(docs, MaxCombinedChars);
+        return (true, string.Empty, combined, processedFiles);
+    }
+
+    public async Task<(bool Success, string ErrorMessage, List<ExtractedVirtualDocument> Documents)>
+        ExtractDocumentsFromUploadsAsync(
+            IReadOnlyList<IFormFile> files,
+            CancellationToken cancellationToken = default)
+    {
         var maxFileSizeMb = Math.Max(
             await _configuratorService.GetInt(DefinedSettings.MaxProfileImportFileSizeMb, DefaultMaxFileSizeMb),
             0);
@@ -50,8 +67,8 @@ public partial class ProfileFileExtractorService
             ? Math.Max(maxUploadBytesPerFile * 2, 30L * 1024 * 1024)
             : long.MaxValue;
 
-        var sb = new StringBuilder();
-        var processedFiles = new List<string>();
+        var documents = new List<ExtractedVirtualDocument>();
+        var totalChars = 0;
 
         foreach (var file in files)
         {
@@ -59,60 +76,76 @@ public partial class ProfileFileExtractorService
                 continue;
 
             if (maxFileSizeMb > 0 && file.Length > maxUploadBytesPerFile)
-                return (false, $"File '{file.FileName}' exceeds the {maxFileSizeMb} MB limit.", string.Empty, processedFiles);
+                return (false, $"File '{file.FileName}' exceeds the {maxFileSizeMb} MB limit.", documents);
 
             var ext = Path.GetExtension(file.FileName);
             await using var stream = file.OpenReadStream();
 
             if (ext.Equals(".pdf", StringComparison.OrdinalIgnoreCase))
             {
-                var pdfText = await ExtractPdfAsync(stream, cancellationToken);
-                AppendExtracted(sb, file.FileName, pdfText, processedFiles);
+                var (fullText, pages) = await ExtractPdfPagesAsync(stream, cancellationToken);
+                AddDocumentIfNotEmpty(documents, file.FileName, "pdf", pages, fullText, ref totalChars);
             }
             else if (TextExtensions.Contains(ext))
             {
                 var text = await ReadTextAsync(stream, ext, cancellationToken);
-                AppendExtracted(sb, file.FileName, text, processedFiles);
+                AddDocumentIfNotEmpty(documents, file.FileName, ext.TrimStart('.').ToLowerInvariant(), [], text, ref totalChars);
             }
             else if (ext.Equals(".zip", StringComparison.OrdinalIgnoreCase))
             {
-                var (zipOk, zipError) = await ExtractZipAsync(
+                var (zipOk, zipError) = await ExtractZipDocumentsAsync(
                     stream,
                     file.FileName,
-                    sb,
-                    processedFiles,
+                    documents,
                     maxUploadBytesPerFile,
                     maxZipTotalUncompressedBytes,
+                    totalChars,
                     cancellationToken);
                 if (!zipOk)
-                    return (false, zipError, string.Empty, processedFiles);
+                    return (false, zipError, documents);
+
+                totalChars = documents.Sum(d => d.CharCount);
             }
             else
             {
                 return (false,
                     $"Unsupported file type '{file.FileName}'. Supported formats: PDF (.pdf), text (.txt, .md, .csv, .json, .html), and ZIP (.zip).",
-                    string.Empty,
-                    processedFiles);
+                    documents);
             }
 
-            if (sb.Length >= MaxCombinedChars)
+            if (totalChars >= MaxVirtualDocumentsTotalChars)
+                break;
+        }
+
+        return (true, string.Empty, documents);
+    }
+
+    public static string BuildCombinedExcerpt(IReadOnlyList<ExtractedVirtualDocument> docs, int maxChars = MaxCombinedChars)
+    {
+        var sb = new StringBuilder();
+        foreach (var doc in docs)
+        {
+            if (string.IsNullOrWhiteSpace(doc.FullText))
+                continue;
+
+            sb.AppendLine($"--- FILE: {doc.Name} ---");
+            sb.AppendLine(doc.FullText);
+            sb.AppendLine();
+            if (sb.Length >= maxChars)
                 break;
         }
 
         var combined = sb.ToString().Trim();
-        if (combined.Length > MaxCombinedChars)
-            combined = combined[..MaxCombinedChars];
-
-        return (true, string.Empty, combined, processedFiles);
+        return combined.Length > maxChars ? combined[..maxChars] : combined;
     }
 
-    private async Task<(bool Success, string ErrorMessage)> ExtractZipAsync(
+    private async Task<(bool Success, string ErrorMessage)> ExtractZipDocumentsAsync(
         Stream zipStream,
         string archiveName,
-        StringBuilder target,
-        List<string> processedFiles,
+        List<ExtractedVirtualDocument> target,
         long maxUploadBytesPerFile,
         long maxZipTotalUncompressedBytes,
+        int startingChars,
         CancellationToken cancellationToken)
     {
         try
@@ -124,10 +157,11 @@ public partial class ProfileFileExtractorService
             using var archive = new ZipArchive(ms, ZipArchiveMode.Read, leaveOpen: false);
             long totalUncompressed = 0;
             var entriesProcessed = 0;
+            var totalChars = startingChars;
 
             foreach (var entry in archive.Entries)
             {
-                if (entriesProcessed >= MaxZipEntries || target.Length >= MaxCombinedChars)
+                if (entriesProcessed >= MaxZipEntries || totalChars >= MaxVirtualDocumentsTotalChars)
                     break;
 
                 // Skip directories, macOS metadata, and hidden files
@@ -154,11 +188,17 @@ public partial class ProfileFileExtractorService
                 entriesProcessed++;
 
                 await using var entryStream = entry.Open();
-                var extracted = isPdf
-                    ? await ExtractPdfAsync(entryStream, cancellationToken)
-                    : await ReadTextAsync(entryStream, ext, cancellationToken);
-
-                AppendExtracted(target, $"{archiveName}/{entry.FullName}", extracted, processedFiles);
+                var label = $"{archiveName}/{entry.FullName}";
+                if (isPdf)
+                {
+                    var (fullText, pages) = await ExtractPdfPagesAsync(entryStream, cancellationToken);
+                    AddDocumentIfNotEmpty(target, label, "pdf", pages, fullText, ref totalChars);
+                }
+                else
+                {
+                    var extracted = await ReadTextAsync(entryStream, ext, cancellationToken);
+                    AddDocumentIfNotEmpty(target, label, ext.TrimStart('.').ToLowerInvariant(), [], extracted, ref totalChars);
+                }
             }
 
             return (true, string.Empty);
@@ -169,7 +209,9 @@ public partial class ProfileFileExtractorService
         }
     }
 
-    private async Task<string> ExtractPdfAsync(Stream inputStream, CancellationToken cancellationToken)
+    private async Task<(string FullText, List<string> Pages)> ExtractPdfPagesAsync(
+        Stream inputStream,
+        CancellationToken cancellationToken)
     {
         using var ms = new MemoryStream();
         await inputStream.CopyToAsync(ms, cancellationToken);
@@ -178,28 +220,34 @@ public partial class ProfileFileExtractorService
         try
         {
             using var document = PdfDocument.Open(ms);
+            var pages = new List<string>();
             var sb = new StringBuilder();
+
             foreach (var page in document.GetPages())
             {
                 var pageText = ContentOrderTextExtractor.GetText(page);
                 if (string.IsNullOrWhiteSpace(pageText))
                     pageText = page.Text;
 
-                if (!string.IsNullOrWhiteSpace(pageText))
+                var trimmedPage = (pageText ?? string.Empty).Trim();
+                pages.Add(trimmedPage);
+
+                if (!string.IsNullOrWhiteSpace(trimmedPage))
                 {
-                    sb.AppendLine(pageText.Trim());
+                    sb.AppendLine(trimmedPage);
                     sb.AppendLine();
                 }
 
-                if (sb.Length >= MaxCombinedChars)
+                if (sb.Length >= MaxVirtualDocumentsTotalChars)
                     break;
             }
-            return sb.ToString().Trim();
+
+            return (sb.ToString().Trim(), pages);
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to extract text from PDF stream.");
-            return string.Empty;
+            return (string.Empty, []);
         }
     }
 
@@ -223,19 +271,24 @@ public partial class ProfileFileExtractorService
         return content.Trim();
     }
 
-    private static void AppendExtracted(
-        StringBuilder target,
-        string label,
-        string extractedText,
-        List<string> processedFiles)
+    private static void AddDocumentIfNotEmpty(
+        List<ExtractedVirtualDocument> target,
+        string name,
+        string kind,
+        List<string> pages,
+        string fullText,
+        ref int totalChars)
     {
-        if (string.IsNullOrWhiteSpace(extractedText))
+        if (string.IsNullOrWhiteSpace(fullText))
             return;
 
-        processedFiles.Add(label);
-        target.AppendLine($"--- FILE: {label} ---");
-        target.AppendLine(extractedText);
-        target.AppendLine();
+        var remainingBudget = MaxVirtualDocumentsTotalChars - totalChars;
+        if (remainingBudget <= 0)
+            return;
+
+        var bounded = fullText.Length > remainingBudget ? fullText[..remainingBudget] : fullText;
+        target.Add(new ExtractedVirtualDocument(name, kind, pages, bounded));
+        totalChars += bounded.Length;
     }
 
     [GeneratedRegex(@"<(script|style|noscript|svg)\b[^>]*>[\s\S]*?</\1>", RegexOptions.IgnoreCase | RegexOptions.Compiled)]

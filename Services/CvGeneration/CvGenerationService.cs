@@ -27,7 +27,15 @@ public partial class CvGenerationService
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         PropertyNameCaseInsensitive = true,
+        AllowTrailingCommas = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
         WriteIndented = true
+    };
+
+    private static readonly JsonDocumentOptions JsonParseOptions = new()
+    {
+        AllowTrailingCommas = true,
+        CommentHandling = JsonCommentHandling.Skip
     };
 
     private readonly IAppDbContext _dbContext;
@@ -196,7 +204,8 @@ public partial class CvGenerationService
         Guid applicationId,
         Guid callerUserId,
         bool isOp,
-        string? customInstructions)
+        string? customInstructions,
+        bool useWorkhorseOnly = false)
     {
         var level = await _spaceService.GetAccessLevelAsync(spaceId, callerUserId, isOp);
         if (!SpaceService.CanAccess(level))
@@ -227,13 +236,15 @@ public partial class CvGenerationService
         await _dbContext.GeneratedCvs.AddAsync(entity);
         await _dbContext.Context.SaveChangesAsync();
 
-        var jobId = _backgroundJobClient.Enqueue<ICvGenerationService>(svc => svc.RunGenerationJobAsync(entity.Id));
+        var jobId = _backgroundJobClient.Enqueue<ICvGenerationService>(
+            svc => svc.RunGenerationJobWithModeAsync(entity.Id, useWorkhorseOnly));
         entity.HangfireJobId = jobId;
         await _dbContext.Context.SaveChangesAsync();
         _dbContext.Context.ChangeTracker.Clear();
 
-        _logger.LogInformation("Enqueued CV generation job {JobId} for application {AppId} (GeneratedCv {CvId}, v{Version})",
-            jobId, applicationId, entity.Id, entity.Version);
+        _logger.LogInformation(
+            "Enqueued CV generation job {JobId} for application {AppId} (GeneratedCv {CvId}, v{Version}, workhorseOnly={WorkhorseOnly})",
+            jobId, applicationId, entity.Id, entity.Version, useWorkhorseOnly);
 
         return (false, false, new GeneratedCvSummaryDto(
             entity.Id,
@@ -252,10 +263,18 @@ public partial class CvGenerationService
     }
 
     /// <summary>
-    /// Hangfire background job executing the two-tier Heavy -> Workhorse -> Playwright PDF pipeline.
+    /// Backwards-compatible Hangfire entry point for two-tier Heavy -> Workhorse generation.
     /// </summary>
     [AutomaticRetry(Attempts = 0)]
-    public async Task RunGenerationJobAsync(Guid generatedCvId)
+    public Task RunGenerationJobAsync(Guid generatedCvId) =>
+        RunGenerationJobWithModeAsync(generatedCvId, useWorkhorseOnly: false);
+
+    /// <summary>
+    /// Hangfire background job executing either the two-tier Heavy -> Workhorse -> Playwright PDF pipeline
+    /// or direct Workhorse-only -> Playwright PDF generation.
+    /// </summary>
+    [AutomaticRetry(Attempts = 0)]
+    public async Task RunGenerationJobWithModeAsync(Guid generatedCvId, bool useWorkhorseOnly)
     {
         var cv = await _dbContext.GeneratedCvs
             .Include(c => c.CvApplication)
@@ -284,25 +303,30 @@ public partial class CvGenerationService
                 await _dbContext.Context.SaveChangesAsync();
             }
 
-            // Stage 2: Heavy Model ("Architect") -> CV Blueprint JSON
-            cv.Status = GeneratedCvStatus.Planning;
-            var heavyConfig = await _aiProviderService.GetSlotConfigAsync(AiSlot.Heavy);
-            cv.HeavyModelUsed = FormatModelLabel(heavyConfig);
-            await _dbContext.Context.SaveChangesAsync();
+            // Stage 2: Optional Heavy Model ("Architect") -> CV Blueprint JSON
+            if (!useWorkhorseOnly)
+            {
+                cv.Status = GeneratedCvStatus.Planning;
+                var heavyConfig = await _aiProviderService.GetSlotConfigAsync(AiSlot.Heavy);
+                cv.HeavyModelUsed = FormatModelLabel(heavyConfig);
+                await _dbContext.Context.SaveChangesAsync();
 
-            var heavyPrompt = BuildHeavyArchitectPrompt(space, app, cv.ScrapedJobText, cv.CustomInstructions);
-            var heavyResult = await _aiProviderService.CompleteAsync(
-                AiSlot.Heavy,
-                new AiCompletionRequest(
-                    SystemPrompt: HeavyArchitectSystemPrompt,
-                    UserPrompt: heavyPrompt,
-                    SessionId: sessionId));
+                var heavyPrompt = BuildHeavyArchitectPrompt(space, app, cv.ScrapedJobText, cv.CustomInstructions);
+                var heavyTools = new HireMeVirtualToolSet(space.Id, _dbContext, _jobPageScraperService);
+                var heavyResult = await _aiProviderService.CompleteAsync(
+                    AiSlot.Heavy,
+                    new AiCompletionRequest(
+                        SystemPrompt: HeavyArchitectSystemPrompt,
+                        UserPrompt: heavyPrompt,
+                        SessionId: sessionId,
+                        ToolExecutor: heavyTools));
 
-            if (!heavyResult.Success || string.IsNullOrWhiteSpace(heavyResult.Content))
-                throw new InvalidOperationException($"Heavy model failed: {heavyResult.ErrorMessage ?? "Empty response."}");
+                if (!heavyResult.Success || string.IsNullOrWhiteSpace(heavyResult.Content))
+                    throw new InvalidOperationException($"Heavy model failed: {heavyResult.ErrorMessage ?? "Empty response."}");
 
-            cv.HeavyBlueprintJson = CleanJsonOutput(heavyResult.Content);
-            await _dbContext.Context.SaveChangesAsync();
+                cv.HeavyBlueprintJson = CleanJsonOutput(heavyResult.Content);
+                await _dbContext.Context.SaveChangesAsync();
+            }
 
             // Stage 3: Workhorse Model ("Builder") -> Self-contained A4 HTML+CSS
             cv.Status = GeneratedCvStatus.Generating;
@@ -310,13 +334,26 @@ public partial class CvGenerationService
             cv.WorkhorseModelUsed = FormatModelLabel(workhorseConfig);
             await _dbContext.Context.SaveChangesAsync();
 
-            var workhorsePrompt = BuildWorkhorsePrompt(space, app, cv.HeavyBlueprintJson);
+            var workhorsePrompt = useWorkhorseOnly
+                ? BuildWorkhorseDirectPrompt(space, app, cv.ScrapedJobText, cv.CustomInstructions)
+                : BuildWorkhorsePrompt(space, app, cv.HeavyBlueprintJson!);
+
+            var workhorseSystemPrompt = useWorkhorseOnly
+                ? WorkhorseDirectBuilderSystemPrompt
+                : WorkhorseBuilderSystemPrompt;
+
+            var workhorseTools = new HireMeVirtualToolSet(
+                space.Id,
+                _dbContext,
+                _jobPageScraperService,
+                includeHtmlValidator: true);
             var workhorseResult = await _aiProviderService.CompleteAsync(
                 AiSlot.Workhorse,
                 new AiCompletionRequest(
-                    SystemPrompt: WorkhorseBuilderSystemPrompt,
+                    SystemPrompt: workhorseSystemPrompt,
                     UserPrompt: workhorsePrompt,
-                    SessionId: sessionId));
+                    SessionId: sessionId,
+                    ToolExecutor: workhorseTools));
 
             if (!workhorseResult.Success || string.IsNullOrWhiteSpace(workhorseResult.Content))
                 throw new InvalidOperationException($"Workhorse model failed: {workhorseResult.ErrorMessage ?? "Empty response."}");
@@ -364,7 +401,8 @@ public partial class CvGenerationService
             Guid callerUserId,
             bool isOp,
             AiAssistProfileRequest request,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            IReadOnlyList<ExtractedVirtualDocument>? attachedDocuments = null)
     {
         var level = await _spaceService.GetAccessLevelAsync(spaceId, callerUserId, isOp);
         if (!SpaceService.CanAccess(level))
@@ -374,8 +412,15 @@ public partial class CvGenerationService
         if (space is null)
             return (false, true, "Space not found.", null);
 
-        if (string.IsNullOrWhiteSpace(request.RawCvText))
+        var docs = attachedDocuments?.ToList() ?? [];
+        if (string.IsNullOrWhiteSpace(request.RawCvText) && docs.Count == 0)
             return (false, false, "Please paste your existing CV or profile notes first.", null);
+
+        if (!string.IsNullOrWhiteSpace(request.RawCvText) && docs.Count == 0)
+            docs.Add(new ExtractedVirtualDocument("pasted_cv.txt", "txt", [], request.RawCvText.Trim()));
+
+        var slotConfig = await _aiProviderService.GetSlotConfigAsync(request.ModelSlot);
+        var isAgenticOpenCode = slotConfig.Provider == AiProviderType.OpenCodeGo;
 
         var userPrompt = new StringBuilder();
         userPrompt.AppendLine($"Candidate Full Name: {space.FullName}");
@@ -386,16 +431,48 @@ public partial class CvGenerationService
             userPrompt.AppendLine("Desired CV Style Preferences:");
             userPrompt.AppendLine(request.DesiredStyleNotes.Trim());
         }
-        userPrompt.AppendLine();
-        userPrompt.AppendLine("Raw CV / Career History Text:");
-        userPrompt.AppendLine(request.RawCvText.Trim());
 
+        if (isAgenticOpenCode && docs.Count > 0)
+        {
+            userPrompt.AppendLine();
+            userPrompt.AppendLine("=== ATTACHED DOCUMENTS MANIFEST ===");
+            for (var i = 0; i < docs.Count; i++)
+            {
+                var d = docs[i];
+                var pageInfo = d.PageCount > 0 ? $", {d.PageCount} page(s)" : string.Empty;
+                userPrompt.AppendLine($"[{i}] {d.Name} ({d.Kind}{pageInfo}, {d.CharCount} chars)");
+            }
+            userPrompt.AppendLine("You may use `list_attached_documents`, `read_attached_document`, and `search_attached_documents` to inspect any file or PDF page in full.");
+        }
+
+        var rawInlineText = !string.IsNullOrWhiteSpace(request.RawCvText)
+            ? request.RawCvText.Trim()
+            : ProfileFileExtractorService.BuildCombinedExcerpt(docs);
+
+        if (!string.IsNullOrWhiteSpace(rawInlineText))
+        {
+            userPrompt.AppendLine();
+            if (isAgenticOpenCode && rawInlineText.Length > 12_000)
+            {
+                userPrompt.AppendLine("Initial Excerpt of Attached CV / Career History (use `read_attached_document` for the full remaining text):");
+                userPrompt.AppendLine(rawInlineText[..12_000]);
+            }
+            else
+            {
+                userPrompt.AppendLine("Raw CV / Career History Text:");
+                userPrompt.AppendLine(rawInlineText);
+            }
+        }
+
+        var toolSet = new HireMeVirtualToolSet(spaceId, _dbContext, _jobPageScraperService, docs);
         var aiResult = await _aiProviderService.CompleteAsync(
             request.ModelSlot,
             new AiCompletionRequest(
                 SystemPrompt: ProfileExtractionSystemPrompt,
                 UserPrompt: userPrompt.ToString(),
-                SessionId: $"hireme-profile-assist-{spaceId:N}"),
+                SessionId: $"hireme-profile-assist-{spaceId:N}",
+                ToolExecutor: toolSet,
+                MaxToolTurns: 10),
             cancellationToken);
 
         if (!aiResult.Success || string.IsNullOrWhiteSpace(aiResult.Content))
@@ -404,7 +481,7 @@ public partial class CvGenerationService
         try
         {
             var cleanedJson = CleanJsonOutput(aiResult.Content);
-            using var doc = JsonDocument.Parse(cleanedJson);
+            using var doc = JsonDocument.Parse(cleanedJson, JsonParseOptions);
             var root = doc.RootElement;
 
             SpaceProfileData profileData;
@@ -426,8 +503,14 @@ public partial class CvGenerationService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to deserialize {Slot} model profile assist output.", request.ModelSlot);
-            return (false, false, $"{request.ModelSlot} model returned invalid JSON: {ex.Message}", null);
+            var preview = aiResult.Content.Length > 280 ? aiResult.Content[..280] + "..." : aiResult.Content;
+            _logger.LogWarning(ex,
+                "Failed to deserialize {Slot} model profile assist output. Raw snippet: {Snippet}",
+                request.ModelSlot,
+                preview);
+            return (false, false,
+                $"{request.ModelSlot} model did not return valid JSON (output started with: \"{preview.Replace('\n', ' ').Trim()}\"). Try retrying or using the Heavy model.",
+                null);
         }
     }
 
@@ -489,12 +572,14 @@ public partial class CvGenerationService
         var slotConfig = await _aiProviderService.GetSlotConfigAsync(request.ModelSlot);
         var modelUsed = FormatModelLabel(slotConfig);
 
+        var chatTools = new HireMeVirtualToolSet(spaceId, _dbContext, _jobPageScraperService);
         var aiResult = await _aiProviderService.CompleteAsync(
             request.ModelSlot,
             new AiCompletionRequest(
                 SystemPrompt: ProfileChatEditSystemPrompt,
                 UserPrompt: sb.ToString(),
-                SessionId: $"hireme-profile-chat-{spaceId:N}"),
+                SessionId: $"hireme-profile-chat-{spaceId:N}",
+                ToolExecutor: chatTools),
             cancellationToken);
 
         if (!aiResult.Success || string.IsNullOrWhiteSpace(aiResult.Content))
@@ -503,7 +588,7 @@ public partial class CvGenerationService
         try
         {
             var cleanedJson = CleanJsonOutput(aiResult.Content);
-            using var doc = JsonDocument.Parse(cleanedJson);
+            using var doc = JsonDocument.Parse(cleanedJson, JsonParseOptions);
             var root = doc.RootElement;
 
             var reply = root.TryGetProperty("reply", out var replyProp) && replyProp.ValueKind == JsonValueKind.String
@@ -586,6 +671,166 @@ public partial class CvGenerationService
         }
     }
 
+    public async Task<(bool Forbidden, bool NotFound, string ErrorMessage, AiExtractListingResponse? Result)> ExtractJobListingAsync(
+        Guid spaceId,
+        Guid callerUserId,
+        bool isOp,
+        string? url,
+        string? rawText,
+        List<AiImageAttachment>? screenshots,
+        AiSlot modelSlot = AiSlot.Heavy,
+        CancellationToken cancellationToken = default,
+        IReadOnlyList<ExtractedVirtualDocument>? attachedDocuments = null)
+    {
+        var level = await _spaceService.GetAccessLevelAsync(spaceId, callerUserId, isOp);
+        if (!SpaceService.CanAccess(level))
+            return (true, false, "You do not have access to this space.", null);
+
+        var spaceExists = await _dbContext.Spaces.AsNoTracking().AnyAsync(s => s.Id == spaceId, cancellationToken);
+        if (!spaceExists)
+            return (false, true, "Space not found.", null);
+
+        var trimmedUrl = string.IsNullOrWhiteSpace(url) ? null : url.Trim();
+        var trimmedRawText = string.IsNullOrWhiteSpace(rawText) ? null : rawText.Trim();
+        var hasImages = screenshots is { Count: > 0 };
+        var docs = attachedDocuments?.ToList() ?? [];
+
+        if (trimmedUrl is null && trimmedRawText is null && !hasImages && docs.Count == 0)
+            return (false, false, "Provide a job posting URL, at least one screenshot, or job listing text.", null);
+
+        var warnings = new List<string>();
+        string? scrapedText = null;
+        string? scrapeMethod = null;
+
+        if (trimmedUrl is not null)
+        {
+            var scrape = await _jobPageScraperService.FetchJobListingContentAsync(trimmedUrl, cancellationToken);
+            if (scrape.Success && !string.IsNullOrWhiteSpace(scrape.ExtractedText))
+            {
+                scrapedText = scrape.ExtractedText;
+                scrapeMethod = scrape.UsedMethod;
+                if (!string.IsNullOrWhiteSpace(scrape.Warning))
+                    warnings.Add(scrape.Warning);
+            }
+            else
+            {
+                var reason = scrape.Warning ?? "Could not fetch content from the URL.";
+                if (!hasImages && trimmedRawText is null)
+                {
+                    return (false, false,
+                        $"Could not fetch listing from URL ({reason}). Try taking a screenshot of the listing or pasting its text instead.",
+                        null);
+                }
+
+                warnings.Add($"URL fetch skipped ({reason}); extracted from attached screenshot/text instead.");
+            }
+        }
+
+        var sb = new StringBuilder();
+        if (trimmedUrl is not null)
+            sb.AppendLine($"Source Job Posting URL: {trimmedUrl}");
+
+        if (!string.IsNullOrWhiteSpace(scrapedText))
+        {
+            sb.AppendLine();
+            sb.AppendLine("=== FETCHED WEB PAGE CONTENT ===");
+            sb.AppendLine(scrapedText);
+        }
+
+        if (!string.IsNullOrWhiteSpace(trimmedRawText))
+        {
+            sb.AppendLine();
+            sb.AppendLine("=== PROVIDED LISTING TEXT / FILES ===");
+            sb.AppendLine(trimmedRawText);
+        }
+
+        if (hasImages)
+        {
+            sb.AppendLine();
+            sb.AppendLine($"=== ATTACHED SCREENSHOTS ({screenshots!.Count}) ===");
+            sb.AppendLine("Read all text and details visible in the attached job listing screenshot(s) carefully and combine them with any text above.");
+        }
+
+        var slotConfig = await _aiProviderService.GetSlotConfigAsync(modelSlot);
+        var modelUsed = FormatModelLabel(slotConfig);
+
+        var listingTools = new HireMeVirtualToolSet(spaceId, _dbContext, _jobPageScraperService, docs);
+        var aiResult = await _aiProviderService.CompleteAsync(
+            modelSlot,
+            new AiCompletionRequest(
+                SystemPrompt: JobListingExtractionSystemPrompt,
+                UserPrompt: sb.ToString().Trim(),
+                SessionId: $"hireme-listing-extract-{spaceId:N}",
+                Images: hasImages ? screenshots : null,
+                ToolExecutor: listingTools),
+            cancellationToken);
+
+        if (!aiResult.Success || string.IsNullOrWhiteSpace(aiResult.Content))
+            return (false, false, aiResult.ErrorMessage ?? $"{modelSlot} model failed to extract the job listing.", null);
+
+        try
+        {
+            var cleanedJson = CleanJsonOutput(aiResult.Content);
+            using var doc = JsonDocument.Parse(cleanedJson, JsonParseOptions);
+            var root = doc.RootElement;
+
+            var employerName = GetOptionalString(root, "employerName")?.Trim() ?? string.Empty;
+            var jobTitle = GetOptionalString(root, "jobTitle")?.Trim() ?? string.Empty;
+            var extractedUrl = GetOptionalString(root, "jobUrl")?.Trim();
+            var finalUrl = !string.IsNullOrWhiteSpace(trimmedUrl)
+                ? trimmedUrl
+                : (string.IsNullOrWhiteSpace(extractedUrl) ? null : extractedUrl);
+
+            var location = GetOptionalString(root, "location")?.Trim();
+            var salaryRange = GetOptionalString(root, "salaryRange")?.Trim();
+            var contactPerson = GetOptionalString(root, "contactPerson")?.Trim();
+            var contactEmail = GetOptionalString(root, "contactEmail")?.Trim();
+            var jobDescription = GetOptionalString(root, "jobDescription")?.Trim() ?? string.Empty;
+            var employerNotes = GetOptionalString(root, "employerNotes")?.Trim() ?? string.Empty;
+
+            if (root.TryGetProperty("warnings", out var warnProp) && warnProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var w in warnProp.EnumerateArray())
+                {
+                    if (w.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(w.GetString()))
+                        warnings.Add(w.GetString()!.Trim());
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(employerName) && string.IsNullOrWhiteSpace(jobTitle) &&
+                string.IsNullOrWhiteSpace(jobDescription))
+            {
+                return (false, false,
+                    "The AI model could not find recognizable job listing details in the provided URL/screenshot. Make sure the page isn't behind a login wall or try uploading a clearer screenshot.",
+                    null);
+            }
+
+            return (false, false, string.Empty, new AiExtractListingResponse(
+                EmployerName: employerName,
+                JobTitle: jobTitle,
+                JobUrl: finalUrl,
+                Location: string.IsNullOrWhiteSpace(location) ? null : location,
+                SalaryRange: string.IsNullOrWhiteSpace(salaryRange) ? null : salaryRange,
+                ContactPerson: string.IsNullOrWhiteSpace(contactPerson) ? null : contactPerson,
+                ContactEmail: string.IsNullOrWhiteSpace(contactEmail) ? null : contactEmail,
+                JobDescription: jobDescription,
+                EmployerNotes: employerNotes,
+                ModelUsed: modelUsed,
+                ScrapeMethod: scrapeMethod,
+                Warnings: warnings.Distinct(StringComparer.OrdinalIgnoreCase).ToList()));
+        }
+        catch (Exception ex)
+        {
+            var preview = aiResult.Content.Length > 280 ? aiResult.Content[..280] + "..." : aiResult.Content;
+            _logger.LogWarning(ex,
+                "Failed to parse AI job listing extraction JSON. Raw snippet: {Snippet}",
+                preview);
+            return (false, false,
+                $"{modelSlot} model did not return valid JSON while parsing the job listing. Please retry or switch models.",
+                null);
+        }
+    }
+
     private static string? GetOptionalString(JsonElement root, string propertyName) =>
         root.TryGetProperty(propertyName, out var prop) && prop.ValueKind == JsonValueKind.String
             ? prop.GetString()
@@ -650,6 +895,19 @@ public partial class CvGenerationService
         return sb.ToString();
     }
 
+    private static string BuildWorkhorseDirectPrompt(
+        Space space,
+        CvApplication app,
+        string? scrapedJobText,
+        string? customInstructions)
+    {
+        var sb = new StringBuilder();
+        sb.Append(BuildHeavyArchitectPrompt(space, app, scrapedJobText, customInstructions));
+        sb.AppendLine();
+        sb.AppendLine("Tailor the candidate's factual experience, skills, summary, and visual layout directly for this target employer, and generate the complete, self-contained A4 HTML+CSS CV document now. Output ONLY raw HTML starting with <!DOCTYPE html>.");
+        return sb.ToString();
+    }
+
     private static string FormatModelLabel(AiSlotConfig config) =>
         string.IsNullOrWhiteSpace(config.Model)
             ? config.Provider.ToString()
@@ -657,10 +915,20 @@ public partial class CvGenerationService
 
     private static string CleanJsonOutput(string raw)
     {
-        var trimmed = raw.Trim();
-        var fenceMatch = MarkdownFenceRegex().Match(trimmed);
-        if (fenceMatch.Success)
-            trimmed = fenceMatch.Groups[1].Value.Trim();
+        var trimmed = ThinkingTagRegex().Replace(raw, string.Empty).Trim();
+
+        // If the model emitted fenced code blocks, prefer one containing a valid JSON object.
+        foreach (Match match in MarkdownFenceRegex().Matches(trimmed))
+        {
+            var inner = match.Groups[1].Value.Trim();
+            var extractedFromFence = ExtractBalancedJsonObject(inner);
+            if (extractedFromFence is not null)
+                return extractedFromFence;
+        }
+
+        var extracted = ExtractBalancedJsonObject(trimmed);
+        if (extracted is not null)
+            return extracted;
 
         var firstBrace = trimmed.IndexOf('{');
         var lastBrace = trimmed.LastIndexOf('}');
@@ -668,6 +936,70 @@ public partial class CvGenerationService
             return trimmed[firstBrace..(lastBrace + 1)];
 
         return trimmed;
+    }
+
+    private static string? ExtractBalancedJsonObject(string text)
+    {
+        var start = -1;
+        var depth = 0;
+        var inString = false;
+        var escaped = false;
+
+        for (var i = 0; i < text.Length; i++)
+        {
+            var ch = text[i];
+
+            if (inString)
+            {
+                if (escaped)
+                {
+                    escaped = false;
+                }
+                else if (ch == '\\')
+                {
+                    escaped = true;
+                }
+                else if (ch == '"')
+                {
+                    inString = false;
+                }
+                continue;
+            }
+
+            if (ch == '"')
+            {
+                if (start >= 0)
+                    inString = true;
+                continue;
+            }
+
+            if (ch == '{')
+            {
+                if (depth == 0)
+                    start = i;
+                depth++;
+            }
+            else if (ch == '}' && depth > 0)
+            {
+                depth--;
+                if (depth == 0 && start >= 0)
+                {
+                    var candidate = text[start..(i + 1)];
+                    try
+                    {
+                        using var _ = JsonDocument.Parse(candidate, JsonParseOptions);
+                        return candidate;
+                    }
+                    catch (JsonException)
+                    {
+                        // Keep scanning in case a later balanced object is the valid JSON payload.
+                        start = -1;
+                    }
+                }
+            }
+        }
+
+        return null;
     }
 
     private static string ExtractHtmlDocument(string raw)
@@ -776,6 +1108,24 @@ public partial class CvGenerationService
            - Add break-inside: avoid; on individual job/project/education entries so entries never split awkwardly across pages.
         4. Keep typography crisp (body 9.5pt–10.5pt, clear visual hierarchy, generous line-height ~1.4, balanced whitespace) and honor the blueprint's targetPages, layout, primaryColor, accentColor, and styleNotes.
         5. Omit any empty contact fields or empty sections cleanly.
+        """;
+
+    private const string WorkhorseDirectBuilderSystemPrompt = """
+        You are a senior career strategist and print-focused HTML & CSS resume designer.
+        Inspect the candidate's master profile, Space AI Style Guidance, target employer job description, and any extra instructions, then tailor the CV directly and produce a polished, modern, ATS-friendly, self-contained HTML+CSS CV ready for A4 PDF export.
+
+        STRICT RULES:
+        1. NEVER fabricate employers, degrees, dates, certifications, or skills the candidate does not possess.
+        2. Prioritize and tailor wording, impact bullets, keywords, and section ordering to the target employer and job requirements, honoring the Space AI Style Guidance and Extra Instructions.
+        3. Output ONLY a single complete HTML document starting with <!DOCTYPE html> and ending with </html>. No markdown fences, no commentary.
+        4. Use ZERO external JavaScript and ZERO external CSS/image dependencies (use clean system/web-safe font stacks so headless PDF rendering is instant and reliable).
+        5. Include exact print CSS rules:
+           - @page { size: A4; margin: 0; }
+           - * { box-sizing: border-box; }
+           - html, body { margin: 0; padding: 0; background: #ffffff; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+           - Wrap the CV in a container sized to width: 210mm; min-height: 297mm; margin: 0 auto; with clean inner padding (e.g., 14mm–16mm) so margins look sharp on A4 paper.
+           - Add break-inside: avoid; on individual job/project/education entries so entries never split awkwardly across pages.
+        6. Keep typography crisp (body 9.5pt–10.5pt, clear visual hierarchy, generous line-height ~1.4, balanced whitespace) and omit any empty contact fields or empty sections cleanly.
         """;
 
     private const string ProfileExtractionSystemPrompt = """
@@ -902,6 +1252,34 @@ public partial class CvGenerationService
           }
         }
         """;
+
+    private const string JobListingExtractionSystemPrompt = """
+        You extract structured job listing data for a CV application tracker from web page text, pasted text, and/or job posting screenshots.
+
+        RULES:
+        1. Extract factual details directly from the provided content/images. NEVER invent fake company names, salaries, recruiters, or requirements.
+        2. Preserve the language of the listing (or clean English/original wording) without losing technical keywords, tools, qualifications, or responsibilities.
+        3. For "jobDescription", produce a clean, well-structured, comprehensive plain-text summary of the role including: Role Overview, Responsibilities, Requirements / Must-haves, Nice-to-haves, and Tech Stack (if present). Do NOT drop important requirements because this text is used later to tailor the candidate's CV.
+        4. For "employerNotes", capture concise helpful context for the candidate (company domain/product, contract type, perks/benefits, hiring process steps, or subtle tailoring tips mentioned in the listing). Leave empty string "" if none.
+        5. Leave optional fields ("location", "salaryRange", "contactPerson", "contactEmail", "jobUrl") as null if not explicitly present.
+        6. If the input looks truncated, partial, or behind a login/cookie wall, add a short note in "warnings".
+        7. Respond with ONLY valid JSON matching this schema:
+        {
+          "employerName": "string",
+          "jobTitle": "string",
+          "jobUrl": "string or null",
+          "location": "string or null",
+          "salaryRange": "string or null",
+          "contactPerson": "string or null",
+          "contactEmail": "string or null",
+          "jobDescription": "string",
+          "employerNotes": "string",
+          "warnings": ["string"]
+        }
+        """;
+
+    [GeneratedRegex(@"<(think|reasoning)\b[^>]*>[\s\S]*?</\1>", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex ThinkingTagRegex();
 
     [GeneratedRegex(@"```(?:json|html)?\s*([\s\S]*?)```", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
     private static partial Regex MarkdownFenceRegex();

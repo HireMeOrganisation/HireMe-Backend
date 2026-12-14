@@ -36,7 +36,9 @@ public record GeneratedCvDetailDto(
     DateTime CreatedAt,
     DateTime? CompletedAt);
 
-public record EnqueueCvGenerationRequest(string? CustomInstructions = null);
+public record EnqueueCvGenerationRequest(
+    string? CustomInstructions = null,
+    bool UseWorkhorseOnly = false);
 
 public record AiAssistProfileRequest(
     string RawCvText,
@@ -69,3 +71,17 @@ public record AiChatEditProfileResponse(
     string ContactEmail,
     SpaceProfileData ProfileData,
     string AiStyleGuidance);
+
+public record AiExtractListingResponse(
+    string EmployerName,
+    string JobTitle,
+    string? JobUrl,
+    string? Location,
+    string? SalaryRange,
+    string? ContactPerson,
+    string? ContactEmail,
+    string JobDescription,
+    string EmployerNotes,
+    string ModelUsed,
+    string? ScrapeMethod,
+    List<string> Warnings);

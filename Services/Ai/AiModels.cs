@@ -19,17 +19,26 @@ public record AiModelOption(
     string Id,
     string DisplayName);
 
+public record AiImageAttachment(
+    string FileName,
+    string ContentType,
+    byte[] Data);
+
 public record AiCompletionRequest(
     string SystemPrompt,
     string UserPrompt,
     string? JsonSchema = null,
-    string? SessionId = null);
+    string? SessionId = null,
+    List<AiImageAttachment>? Images = null,
+    IAiToolExecutor? ToolExecutor = null,
+    int MaxToolTurns = 8);
 
 public record AiCompletionResponse(
     bool Success,
     string Content,
     string? ErrorMessage = null,
-    long LatencyMs = 0);
+    long LatencyMs = 0,
+    List<string>? ToolCallsUsed = null);
 
 public record AiConnectionTestResult(
     bool Success,
