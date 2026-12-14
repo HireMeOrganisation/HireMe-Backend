@@ -37,6 +37,9 @@
 
     <ItemGroup>
       <Folder Include="Data\Migrations\" />
+      <None Update="Assets\logo.png">
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      </None>
     </ItemGroup>
 
 </Project>

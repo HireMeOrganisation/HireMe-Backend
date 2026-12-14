@@ -1,13 +1,14 @@
 using DIAutowire.Attributes.Implementation;
 using DIAutowire.Attributes.Interface;
 using FluentEmail.Core;
+using FluentEmail.Core.Models;
 using Hangfire;
 using HireMe.Helpers;
 
 namespace HireMe.Services.Email;
 
 /// <summary>
-/// Provides email-sending functionality using FluentEmail.
+/// Provides email-sending functionality using FluentEmail with optional inline HireMe! logo embedding.
 /// </summary>
 [Service]
 [Autowire]
@@ -27,13 +28,9 @@ public partial class EmailService
     public bool IsEmailEnabled => _configuration.GetValue<bool>("Email:Enable");
 
     /// <summary>
-    /// Sends an HTML email asynchronously.
+    /// Sends an HTML email asynchronously, optionally attaching the HireMe! logo inline as <c>cid:hireme-logo</c>.
     /// </summary>
-    /// <param name="to">Recipient email address.</param>
-    /// <param name="subject">Email subject line.</param>
-    /// <param name="body">Email body content (sent as HTML).</param>
-    /// <returns>A task that completes when the send operation finishes.</returns>
-    public async Task SendEmailAsync(string to, string subject, string body)
+    public async Task SendEmailAsync(string to, string subject, string body, bool embedLogo = false)
     {
         if (!IsEmailEnabled)
         {
@@ -48,16 +45,43 @@ public partial class EmailService
             .Subject(subject)
             .Body(body, isHtml: true);
 
-        await email.SendAsync();
+        MemoryStream? logoStream = null;
+        try
+        {
+            if (embedLogo)
+            {
+                var logoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "logo.png");
+                if (File.Exists(logoPath))
+                {
+                    logoStream = new MemoryStream(await File.ReadAllBytesAsync(logoPath));
+                    email.Attach(new Attachment
+                    {
+                        Data = logoStream,
+                        ContentType = "image/png",
+                        Filename = "logo.png",
+                        IsInline = true,
+                        ContentId = EmailTemplates.LogoContentId
+                    });
+                }
+                else
+                {
+                    _logger.LogWarning("Inline email logo not found at {LogoPath}", logoPath);
+                }
+            }
+
+            await email.SendAsync();
+        }
+        finally
+        {
+            if (logoStream is not null)
+                await logoStream.DisposeAsync();
+        }
     }
 
     /// <summary>
     /// Enqueues an email to be sent asynchronously using Hangfire.
     /// </summary>
-    /// <param name="to">Recipient email address.</param>
-    /// <param name="subject">Email subject line.</param>
-    /// <param name="body">Email body content (sent as HTML).</param>
-    public async Task EnqueueEmailAsync(string to, string subject, string body)
+    public async Task EnqueueEmailAsync(string to, string subject, string body, bool embedLogo = false)
     {
         var (success, errorMessage) = await Try.Invoke(() =>
         {
@@ -70,8 +94,7 @@ public partial class EmailService
 
             _logger.LogInformation("Enqueuing email to {to} with subject {subject}", to, subject);
 
-            // Enqueue the email sending operation using Hangfire
-            BackgroundJob.Enqueue(() => SendEmailAsync(to, subject, body));
+            BackgroundJob.Enqueue(() => SendEmailAsync(to, subject, body, embedLogo));
 
             return Task.CompletedTask;
         });

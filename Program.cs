@@ -25,7 +25,7 @@ builder.Services.AddRestClient(
 
 if (builder.Configuration.GetValue<bool>("Email:Enable"))
 {
-    builder.Services.AddFluentEmail(builder.Configuration["Email:Address"])
+    builder.Services.AddFluentEmail(builder.Configuration["Email:Address"], "HireMe!")
         .AddSmtpSender(builder.Configuration["Email:SmtpServer"],
         builder.Configuration.GetValue<int>("Email:SmtpPort"),
             builder.Configuration["Email:Address"],

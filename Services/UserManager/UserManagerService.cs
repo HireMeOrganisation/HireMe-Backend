@@ -171,7 +171,10 @@ public partial class UserManagerService
 
         user.IsActive = !user.IsActive;
         if (!user.IsActive)
+        {
             user.UserTokenValidationId = Guid.NewGuid();
+            await _passwordResetRequestRepository.DeleteWhere(r => r.UserId == user.Id);
+        }
 
         await _userRepository.Update(user);
 
@@ -195,7 +198,10 @@ public partial class UserManagerService
         user.BannedAt = isBanned ? DateTime.UtcNow : null;
 
         if (isBanned)
+        {
             user.UserTokenValidationId = Guid.NewGuid();
+            await _passwordResetRequestRepository.DeleteWhere(r => r.UserId == user.Id);
+        }
 
         await _userRepository.Update(user);
 
@@ -422,7 +428,7 @@ public partial class UserManagerService
     {
         var user = await _userRepository.Get(u => u.Email == email);
 
-        if (user is null)
+        if (user is null || !user.IsActive || user.IsBanned)
             return (false, "Request rejected.");
 
         var (resetRequest, _) = await AccessUserPasswordResetRequest(user, false, true);
@@ -489,16 +495,24 @@ public partial class UserManagerService
             return true;
         }
 
+        if (!user.IsActive || user.IsBanned)
+        {
+            _logger.LogWarning("Password reset ignored for disabled/banned user {Username}.", user.Username);
+            return true;
+        }
+
         var (_, generatedToken) = await AccessUserPasswordResetRequest(user, true, true);
 
         if (generatedToken is not null)
-            await _emailService.EnqueueEmailAsync(user.Email, "HireMe! Password Reset Request", $"""
-                 <h2>Password Reset Request</h2>
-                 <p>We received a request to reset your password. Use the following token to reset your password:</p>
-                 <h3>{generatedToken}</h3>
-                 <p>This token is valid for a limited time. Please use it promptly to reset your password.</p>
-                 <p>If you did not request a password reset, please ignore this email.</p>
-                 """);
+        {
+            var attemptWindowMinutes = _configuration.GetValue("PasswordReset:AttemptWindowInMinutes", 15);
+            var htmlBody = EmailTemplates.BuildPasswordResetEmail(user.Username, generatedToken, attemptWindowMinutes);
+            await _emailService.EnqueueEmailAsync(
+                user.Email,
+                "HireMe! — Password Recovery Code",
+                htmlBody,
+                embedLogo: true);
+        }
 
         return true;
     }
