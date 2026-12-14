@@ -350,13 +350,18 @@ public class CvTrackerController : ControllerBase
         [FromBody] EnqueueCvGenerationRequest? request = null)
     {
         var (userId, isOp) = GetCurrentUser();
+        var mode = request?.Mode
+            ?? (request?.UseWorkhorseOnly == true ? CvGenerationMode.WorkhorseOnly : CvGenerationMode.TwoTier);
+        var includePhoto = request?.IncludePhoto ?? true;
+
         var (forbidden, appNotFound, cv) = await _cvGenerationService.EnqueueGenerationAsync(
             spaceId,
             applicationId,
             userId,
             isOp,
             request?.CustomInstructions,
-            request?.UseWorkhorseOnly ?? false);
+            mode,
+            includePhoto);
 
         if (forbidden)
             return StatusCode(StatusCodes.Status403Forbidden,

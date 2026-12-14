@@ -43,6 +43,7 @@ public record SpaceDetailDto(
     bool CanDelete,
     SpaceProfileData ProfileData,
     string AiStyleGuidance,
+    bool HasPhoto,
     DateTime CreatedAt,
     DateTime UpdatedAt);
 

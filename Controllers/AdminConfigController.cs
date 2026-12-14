@@ -166,7 +166,7 @@ public class AdminConfigController : ControllerBase
             ExecutablePath: string.IsNullOrWhiteSpace(request.ExecutablePath) ? "agy" : request.ExecutablePath.Trim(),
             Effort: request.Effort.Trim(),
             Agent: request.Agent.Trim(),
-            TimeoutSeconds: Math.Clamp(request.TimeoutSeconds, 10, 600),
+            TimeoutSeconds: Math.Max(request.TimeoutSeconds, 0),
             Temperature: Math.Clamp(request.Temperature, 0.0, 2.0),
             MaxTokens: Math.Clamp(request.MaxTokens, 64, 65536));
     }

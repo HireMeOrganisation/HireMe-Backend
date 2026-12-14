@@ -240,6 +240,108 @@ public class SpacesController : ControllerBase
         return Ok(result);
     }
 
+    [HttpGet("{spaceId:guid}/Photo")]
+    [ProducesResponseType(typeof(byte[]), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GetPhoto(Guid spaceId)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (found, forbidden, photoBytes, contentType) =
+            await _spaceService.GetSpacePhotoAsync(spaceId, userId, isOp);
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = "You do not have access to this space." });
+
+        if (!found || photoBytes is null)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = "Candidate photo not found." });
+
+        return File(photoBytes, contentType ?? "image/jpeg");
+    }
+
+    [HttpPost("{spaceId:guid}/Photo")]
+    [Consumes("multipart/form-data")]
+    [DisableRequestSizeLimit]
+    [RequestFormLimits(MultipartBodyLengthLimit = long.MaxValue)]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> UploadPhoto(
+        Guid spaceId,
+        IFormFile? file,
+        CancellationToken cancellationToken = default)
+    {
+        if (file is null || file.Length == 0)
+            return BadRequest(new ProblemDetails { Title = "Invalid File", Detail = "Please upload an image file." });
+
+        var maxMb = await _configuratorService.GetInt(DefinedSettings.MaxProfileImportFileSizeMb, 25);
+        if (maxMb > 0 && file.Length > maxMb * 1024L * 1024L)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "File Too Large",
+                Detail = $"Photo exceeds the configured {maxMb} MB limit."
+            });
+        }
+
+        var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
+        var mime = ext switch
+        {
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".webp" => "image/webp",
+            _ => file.ContentType?.ToLowerInvariant() is "image/png" or "image/jpeg" or "image/webp"
+                ? file.ContentType.ToLowerInvariant()
+                : null
+        };
+
+        if (mime is null)
+        {
+            return BadRequest(new ProblemDetails
+            {
+                Title = "Unsupported Image",
+                Detail = "Supported CV photo formats are PNG, JPG/JPEG, and WEBP."
+            });
+        }
+
+        await using var ms = new MemoryStream();
+        await file.CopyToAsync(ms, cancellationToken);
+
+        var (userId, isOp) = GetCurrentUser();
+        var (found, forbidden, errorMessage) =
+            await _spaceService.UpdateSpacePhotoAsync(spaceId, userId, isOp, ms.ToArray(), mime);
+
+        if (!found)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = errorMessage });
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = errorMessage });
+
+        return Ok();
+    }
+
+    [HttpDelete("{spaceId:guid}/Photo")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> DeletePhoto(Guid spaceId)
+    {
+        var (userId, isOp) = GetCurrentUser();
+        var (found, forbidden) = await _spaceService.DeleteSpacePhotoAsync(spaceId, userId, isOp);
+
+        if (!found)
+            return NotFound(new ProblemDetails { Title = "Not Found", Detail = "Space not found." });
+
+        if (forbidden)
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new ProblemDetails { Title = "Forbidden", Detail = "You do not have access to this space." });
+
+        return Ok();
+    }
+
     [HttpDelete("{spaceId:guid}")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(ProblemDetails), StatusCodes.Status403Forbidden)]

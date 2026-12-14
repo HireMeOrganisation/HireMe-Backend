@@ -88,7 +88,7 @@ public partial class AiProviderService
             ExecutablePath: executablePath,
             Effort: effort,
             Agent: agent,
-            TimeoutSeconds: Math.Clamp(timeoutSeconds, 10, 600),
+            TimeoutSeconds: Math.Max(timeoutSeconds, 0),
             Temperature: Math.Clamp(temperature, 0.0, 2.0),
             MaxTokens: Math.Clamp(maxTokens, 64, 65536));
     }
@@ -116,7 +116,7 @@ public partial class AiProviderService
             string.IsNullOrWhiteSpace(executablePath) ? "agy" : executablePath.Trim());
         await _configuratorService.Set(keys.Effort, effort.Trim());
         await _configuratorService.Set(keys.Agent, agent.Trim());
-        await _configuratorService.Set(keys.TimeoutSeconds, Math.Clamp(timeoutSeconds, 10, 600).ToString(CultureInfo.InvariantCulture));
+        await _configuratorService.Set(keys.TimeoutSeconds, Math.Max(timeoutSeconds, 0).ToString(CultureInfo.InvariantCulture));
         await _configuratorService.Set(keys.Temperature, Math.Clamp(temperature, 0.0, 2.0).ToString(CultureInfo.InvariantCulture));
         await _configuratorService.Set(keys.MaxTokens, Math.Clamp(maxTokens, 64, 65536).ToString(CultureInfo.InvariantCulture));
     }
@@ -163,7 +163,7 @@ public partial class AiProviderService
         CancellationToken cancellationToken = default)
     {
         var response = await CompleteWithConfigAsync(
-            config with { MaxTokens = Math.Min(config.MaxTokens, 2048), TimeoutSeconds = Math.Min(config.TimeoutSeconds, 60) },
+            config with { MaxTokens = Math.Min(config.MaxTokens, 2048) },
             new AiCompletionRequest(
                 SystemPrompt: "You are a connectivity probe. Reply briefly.",
                 UserPrompt: "Reply with the single word OK.",
@@ -296,7 +296,9 @@ public partial class AiProviderService
 
         var url = $"{baseUrl.TrimEnd('/')}/chat/completions";
         using var client = _httpClientFactory.CreateClient();
-        client.Timeout = TimeSpan.FromSeconds(config.TimeoutSeconds);
+        client.Timeout = config.TimeoutSeconds > 0
+            ? TimeSpan.FromSeconds(config.TimeoutSeconds)
+            : Timeout.InfiniteTimeSpan;
 
         var enableTools = isOpenCodeGo && request.ToolExecutor is { Tools.Count: > 0 };
         var sessionId = string.IsNullOrWhiteSpace(request.SessionId)
@@ -561,7 +563,9 @@ public partial class AiProviderService
 
         var url = $"{baseUrl.TrimEnd('/')}/messages";
         using var client = _httpClientFactory.CreateClient();
-        client.Timeout = TimeSpan.FromSeconds(config.TimeoutSeconds);
+        client.Timeout = config.TimeoutSeconds > 0
+            ? TimeSpan.FromSeconds(config.TimeoutSeconds)
+            : Timeout.InfiniteTimeSpan;
 
         var enableTools = isOpenCodeGo && request.ToolExecutor is { Tools.Count: > 0 };
         var sessionId = string.IsNullOrWhiteSpace(request.SessionId)
@@ -997,7 +1001,8 @@ public partial class AiProviderService
             process.Start();
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(config.TimeoutSeconds + 15));
+            if (config.TimeoutSeconds > 0)
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds((double)config.TimeoutSeconds + 15));
 
             var stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
             var stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);

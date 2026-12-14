@@ -1,8 +1,17 @@
+using System.Text.Json.Serialization;
 using HireMe.Data.Entities;
 using HireMe.Services.Ai;
 using HireMe.Services.Spaces;
 
 namespace HireMe.Services.CvGeneration;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum CvGenerationMode
+{
+    TwoTier,
+    HeavyOnly,
+    WorkhorseOnly
+}
 
 public record GeneratedCvSummaryDto(
     Guid Id,
@@ -38,7 +47,9 @@ public record GeneratedCvDetailDto(
 
 public record EnqueueCvGenerationRequest(
     string? CustomInstructions = null,
-    bool UseWorkhorseOnly = false);
+    bool UseWorkhorseOnly = false,
+    CvGenerationMode? Mode = null,
+    bool IncludePhoto = true);
 
 public record AiAssistProfileRequest(
     string RawCvText,

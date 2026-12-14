@@ -23,6 +23,8 @@ namespace HireMe.Services.CvGeneration;
 [Autowire]
 public partial class CvGenerationService
 {
+    private const string CandidatePhotoToken = "{{CANDIDATE_PHOTO_DATA_URI}}";
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -205,7 +207,8 @@ public partial class CvGenerationService
         Guid callerUserId,
         bool isOp,
         string? customInstructions,
-        bool useWorkhorseOnly = false)
+        CvGenerationMode mode = CvGenerationMode.TwoTier,
+        bool includePhoto = true)
     {
         var level = await _spaceService.GetAccessLevelAsync(spaceId, callerUserId, isOp);
         if (!SpaceService.CanAccess(level))
@@ -237,14 +240,14 @@ public partial class CvGenerationService
         await _dbContext.Context.SaveChangesAsync();
 
         var jobId = _backgroundJobClient.Enqueue<ICvGenerationService>(
-            svc => svc.RunGenerationJobWithModeAsync(entity.Id, useWorkhorseOnly));
+            svc => svc.RunGenerationJobWithPipelineAsync(entity.Id, mode, includePhoto));
         entity.HangfireJobId = jobId;
         await _dbContext.Context.SaveChangesAsync();
         _dbContext.Context.ChangeTracker.Clear();
 
         _logger.LogInformation(
-            "Enqueued CV generation job {JobId} for application {AppId} (GeneratedCv {CvId}, v{Version}, workhorseOnly={WorkhorseOnly})",
-            jobId, applicationId, entity.Id, entity.Version, useWorkhorseOnly);
+            "Enqueued CV generation job {JobId} for application {AppId} (GeneratedCv {CvId}, v{Version}, mode={Mode}, includePhoto={IncludePhoto})",
+            jobId, applicationId, entity.Id, entity.Version, mode, includePhoto);
 
         return (false, false, new GeneratedCvSummaryDto(
             entity.Id,
@@ -267,14 +270,24 @@ public partial class CvGenerationService
     /// </summary>
     [AutomaticRetry(Attempts = 0)]
     public Task RunGenerationJobAsync(Guid generatedCvId) =>
-        RunGenerationJobWithModeAsync(generatedCvId, useWorkhorseOnly: false);
+        RunGenerationJobWithPipelineAsync(generatedCvId, CvGenerationMode.TwoTier, includePhoto: true);
 
     /// <summary>
-    /// Hangfire background job executing either the two-tier Heavy -> Workhorse -> Playwright PDF pipeline
-    /// or direct Workhorse-only -> Playwright PDF generation.
+    /// Backwards-compatible Hangfire entry point for bool workhorse-only mode.
     /// </summary>
     [AutomaticRetry(Attempts = 0)]
-    public async Task RunGenerationJobWithModeAsync(Guid generatedCvId, bool useWorkhorseOnly)
+    public Task RunGenerationJobWithModeAsync(Guid generatedCvId, bool useWorkhorseOnly) =>
+        RunGenerationJobWithPipelineAsync(
+            generatedCvId,
+            useWorkhorseOnly ? CvGenerationMode.WorkhorseOnly : CvGenerationMode.TwoTier,
+            includePhoto: true);
+
+    /// <summary>
+    /// Hangfire background job executing TwoTier (Heavy -> Workhorse), HeavyOnly, or WorkhorseOnly CV generation,
+    /// injecting the candidate's portrait photo (when available and enabled) and rendering to A4 PDF via Playwright.
+    /// </summary>
+    [AutomaticRetry(Attempts = 0)]
+    public async Task RunGenerationJobWithPipelineAsync(Guid generatedCvId, CvGenerationMode mode, bool includePhoto)
     {
         var cv = await _dbContext.GeneratedCvs
             .Include(c => c.CvApplication)
@@ -290,6 +303,7 @@ public partial class CvGenerationService
         var app = cv.CvApplication;
         var space = app.Space;
         var sessionId = $"hireme-cv-app-{app.Id:N}";
+        var embedPhoto = includePhoto && space.PhotoBytes is { Length: > 0 };
 
         try
         {
@@ -303,15 +317,15 @@ public partial class CvGenerationService
                 await _dbContext.Context.SaveChangesAsync();
             }
 
-            // Stage 2: Optional Heavy Model ("Architect") -> CV Blueprint JSON
-            if (!useWorkhorseOnly)
+            if (mode == CvGenerationMode.TwoTier)
             {
+                // Stage 2: Heavy Model ("Architect") -> CV Blueprint JSON
                 cv.Status = GeneratedCvStatus.Planning;
                 var heavyConfig = await _aiProviderService.GetSlotConfigAsync(AiSlot.Heavy);
                 cv.HeavyModelUsed = FormatModelLabel(heavyConfig);
                 await _dbContext.Context.SaveChangesAsync();
 
-                var heavyPrompt = BuildHeavyArchitectPrompt(space, app, cv.ScrapedJobText, cv.CustomInstructions);
+                var heavyPrompt = BuildHeavyArchitectPrompt(space, app, cv.ScrapedJobText, cv.CustomInstructions, embedPhoto);
                 var heavyTools = new HireMeVirtualToolSet(space.Id, _dbContext, _jobPageScraperService);
                 var heavyResult = await _aiProviderService.CompleteAsync(
                     AiSlot.Heavy,
@@ -326,40 +340,65 @@ public partial class CvGenerationService
 
                 cv.HeavyBlueprintJson = CleanJsonOutput(heavyResult.Content);
                 await _dbContext.Context.SaveChangesAsync();
+
+                // Stage 3: Workhorse Model ("Builder") -> Self-contained A4 HTML+CSS
+                cv.Status = GeneratedCvStatus.Generating;
+                var workhorseConfig = await _aiProviderService.GetSlotConfigAsync(AiSlot.Workhorse);
+                cv.WorkhorseModelUsed = FormatModelLabel(workhorseConfig);
+                await _dbContext.Context.SaveChangesAsync();
+
+                var workhorsePrompt = BuildWorkhorsePrompt(space, app, cv.HeavyBlueprintJson, embedPhoto);
+                var workhorseTools = new HireMeVirtualToolSet(
+                    space.Id,
+                    _dbContext,
+                    _jobPageScraperService,
+                    includeHtmlValidator: true);
+                var workhorseResult = await _aiProviderService.CompleteAsync(
+                    AiSlot.Workhorse,
+                    new AiCompletionRequest(
+                        SystemPrompt: WorkhorseBuilderSystemPrompt,
+                        UserPrompt: workhorsePrompt,
+                        SessionId: sessionId,
+                        ToolExecutor: workhorseTools));
+
+                if (!workhorseResult.Success || string.IsNullOrWhiteSpace(workhorseResult.Content))
+                    throw new InvalidOperationException($"Workhorse model failed: {workhorseResult.ErrorMessage ?? "Empty response."}");
+
+                cv.RenderedHtml = InjectCandidatePhoto(ExtractHtmlDocument(workhorseResult.Content), space, embedPhoto);
+                await _dbContext.Context.SaveChangesAsync();
             }
+            else
+            {
+                // Direct Single-Model Mode (HeavyOnly or WorkhorseOnly)
+                var directSlot = mode == CvGenerationMode.HeavyOnly ? AiSlot.Heavy : AiSlot.Workhorse;
+                cv.Status = GeneratedCvStatus.Generating;
+                var slotConfig = await _aiProviderService.GetSlotConfigAsync(directSlot);
+                if (directSlot == AiSlot.Heavy)
+                    cv.HeavyModelUsed = FormatModelLabel(slotConfig);
+                else
+                    cv.WorkhorseModelUsed = FormatModelLabel(slotConfig);
+                await _dbContext.Context.SaveChangesAsync();
 
-            // Stage 3: Workhorse Model ("Builder") -> Self-contained A4 HTML+CSS
-            cv.Status = GeneratedCvStatus.Generating;
-            var workhorseConfig = await _aiProviderService.GetSlotConfigAsync(AiSlot.Workhorse);
-            cv.WorkhorseModelUsed = FormatModelLabel(workhorseConfig);
-            await _dbContext.Context.SaveChangesAsync();
+                var directPrompt = BuildDirectCvPrompt(space, app, cv.ScrapedJobText, cv.CustomInstructions, embedPhoto);
+                var directTools = new HireMeVirtualToolSet(
+                    space.Id,
+                    _dbContext,
+                    _jobPageScraperService,
+                    includeHtmlValidator: true);
+                var directResult = await _aiProviderService.CompleteAsync(
+                    directSlot,
+                    new AiCompletionRequest(
+                        SystemPrompt: DirectCvBuilderSystemPrompt,
+                        UserPrompt: directPrompt,
+                        SessionId: sessionId,
+                        ToolExecutor: directTools));
 
-            var workhorsePrompt = useWorkhorseOnly
-                ? BuildWorkhorseDirectPrompt(space, app, cv.ScrapedJobText, cv.CustomInstructions)
-                : BuildWorkhorsePrompt(space, app, cv.HeavyBlueprintJson!);
+                if (!directResult.Success || string.IsNullOrWhiteSpace(directResult.Content))
+                    throw new InvalidOperationException($"{directSlot} model failed: {directResult.ErrorMessage ?? "Empty response."}");
 
-            var workhorseSystemPrompt = useWorkhorseOnly
-                ? WorkhorseDirectBuilderSystemPrompt
-                : WorkhorseBuilderSystemPrompt;
-
-            var workhorseTools = new HireMeVirtualToolSet(
-                space.Id,
-                _dbContext,
-                _jobPageScraperService,
-                includeHtmlValidator: true);
-            var workhorseResult = await _aiProviderService.CompleteAsync(
-                AiSlot.Workhorse,
-                new AiCompletionRequest(
-                    SystemPrompt: workhorseSystemPrompt,
-                    UserPrompt: workhorsePrompt,
-                    SessionId: sessionId,
-                    ToolExecutor: workhorseTools));
-
-            if (!workhorseResult.Success || string.IsNullOrWhiteSpace(workhorseResult.Content))
-                throw new InvalidOperationException($"Workhorse model failed: {workhorseResult.ErrorMessage ?? "Empty response."}");
-
-            cv.RenderedHtml = ExtractHtmlDocument(workhorseResult.Content);
-            await _dbContext.Context.SaveChangesAsync();
+                cv.RenderedHtml = InjectCandidatePhoto(ExtractHtmlDocument(directResult.Content), space, embedPhoto);
+                await _dbContext.Context.SaveChangesAsync();
+            }
 
             // Stage 4: Playwright HTML -> A4 PDF
             cv.Status = GeneratedCvStatus.RenderingPdf;
@@ -840,13 +879,16 @@ public partial class CvGenerationService
         Space space,
         CvApplication app,
         string? scrapedJobText,
-        string? customInstructions)
+        string? customInstructions,
+        bool includePhoto = false)
     {
         var sb = new StringBuilder();
         sb.AppendLine("=== CANDIDATE MASTER PROFILE ===");
         sb.AppendLine($"Full Name: {space.FullName}");
         sb.AppendLine($"Contact Email: {space.ContactEmail}");
         sb.AppendLine($"Space AI Style Guidance: {space.AiStyleGuidance}");
+        if (includePhoto)
+            sb.AppendLine($"Candidate Portrait Photo: AVAILABLE (instruct the HTML builder to include the portrait photo cleanly in the header/sidebar using src=\"{CandidatePhotoToken}\").");
         sb.AppendLine("Profile Data JSON:");
         sb.AppendLine(space.ProfileDataJson);
         sb.AppendLine();
@@ -881,12 +923,20 @@ public partial class CvGenerationService
         return sb.ToString();
     }
 
-    private static string BuildWorkhorsePrompt(Space space, CvApplication app, string heavyBlueprintJson)
+    private static string BuildWorkhorsePrompt(
+        Space space,
+        CvApplication app,
+        string heavyBlueprintJson,
+        bool includePhoto = false)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"Candidate Full Name: {space.FullName}");
         sb.AppendLine($"Candidate Email: {space.ContactEmail}");
         sb.AppendLine($"Target Employer: {app.EmployerName} — {app.JobTitle}");
+        if (includePhoto)
+        {
+            sb.AppendLine($"Candidate Portrait Photo: AVAILABLE — render the candidate's portrait photo cleanly in the header or sidebar using exact src=\"{CandidatePhotoToken}\" (with object-fit: cover and rounded/circular framing). Keep the token {CandidatePhotoToken} verbatim.");
+        }
         sb.AppendLine();
         sb.AppendLine("=== ARCHITECT BLUEPRINT & TAILORED CONTENT (FOLLOW CLOSELY) ===");
         sb.AppendLine(heavyBlueprintJson);
@@ -895,17 +945,32 @@ public partial class CvGenerationService
         return sb.ToString();
     }
 
-    private static string BuildWorkhorseDirectPrompt(
+    private static string BuildDirectCvPrompt(
         Space space,
         CvApplication app,
         string? scrapedJobText,
-        string? customInstructions)
+        string? customInstructions,
+        bool includePhoto = false)
     {
         var sb = new StringBuilder();
-        sb.Append(BuildHeavyArchitectPrompt(space, app, scrapedJobText, customInstructions));
+        sb.Append(BuildHeavyArchitectPrompt(space, app, scrapedJobText, customInstructions, includePhoto));
         sb.AppendLine();
+        if (includePhoto)
+        {
+            sb.AppendLine($"IMPORTANT PHOTO REQUIREMENT: Embed the candidate's portrait photo cleanly in the header or sidebar using exact <img src=\"{CandidatePhotoToken}\" alt=\"{space.FullName}\" ... /> with object-fit: cover and crisp circular or rounded framing. Keep the placeholder token {CandidatePhotoToken} verbatim.");
+        }
         sb.AppendLine("Tailor the candidate's factual experience, skills, summary, and visual layout directly for this target employer, and generate the complete, self-contained A4 HTML+CSS CV document now. Output ONLY raw HTML starting with <!DOCTYPE html>.");
         return sb.ToString();
+    }
+
+    private static string InjectCandidatePhoto(string html, Space space, bool embedPhoto)
+    {
+        if (!embedPhoto || space.PhotoBytes is not { Length: > 0 })
+            return html;
+
+        var mime = string.IsNullOrWhiteSpace(space.PhotoContentType) ? "image/jpeg" : space.PhotoContentType.Trim();
+        var dataUri = $"data:{mime};base64,{Convert.ToBase64String(space.PhotoBytes)}";
+        return html.Replace(CandidatePhotoToken, dataUri, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string FormatModelLabel(AiSlotConfig config) =>
@@ -1110,7 +1175,7 @@ public partial class CvGenerationService
         5. Omit any empty contact fields or empty sections cleanly.
         """;
 
-    private const string WorkhorseDirectBuilderSystemPrompt = """
+    private const string DirectCvBuilderSystemPrompt = """
         You are a senior career strategist and print-focused HTML & CSS resume designer.
         Inspect the candidate's master profile, Space AI Style Guidance, target employer job description, and any extra instructions, then tailor the CV directly and produce a polished, modern, ATS-friendly, self-contained HTML+CSS CV ready for A4 PDF export.
 
@@ -1118,14 +1183,17 @@ public partial class CvGenerationService
         1. NEVER fabricate employers, degrees, dates, certifications, or skills the candidate does not possess.
         2. Prioritize and tailor wording, impact bullets, keywords, and section ordering to the target employer and job requirements, honoring the Space AI Style Guidance and Extra Instructions.
         3. Output ONLY a single complete HTML document starting with <!DOCTYPE html> and ending with </html>. No markdown fences, no commentary.
-        4. Use ZERO external JavaScript and ZERO external CSS/image dependencies (use clean system/web-safe font stacks so headless PDF rendering is instant and reliable).
-        5. Include exact print CSS rules:
+        4. Use ZERO external JavaScript and ZERO external CSS/image dependencies (use clean system/web-safe font stacks so headless PDF rendering is instant and reliable). If a candidate portrait photo token {{CANDIDATE_PHOTO_DATA_URI}} is provided in the prompt, include it cleanly with <img src="{{CANDIDATE_PHOTO_DATA_URI}}" ... />.
+        5. Visual Design Direction (unless overridden by Space AI Style Guidance):
+           - Use a refined, cohesive color system (e.g., deep slate/navy #1e293b primary, muted accent #2563eb or #0f766e, soft tinted surface #f8fafc) — never a plain unstyled black-and-white wall of text.
+           - Choose an appropriate modern layout (structured header band or clean two-column sidebar + main column) with subtle visual dividers, grouped skill tags/pills, clear typographic contrast between role titles, dates, and quantified impact bullets.
+        6. Include exact print CSS rules:
            - @page { size: A4; margin: 0; }
            - * { box-sizing: border-box; }
            - html, body { margin: 0; padding: 0; background: #ffffff; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
            - Wrap the CV in a container sized to width: 210mm; min-height: 297mm; margin: 0 auto; with clean inner padding (e.g., 14mm–16mm) so margins look sharp on A4 paper.
            - Add break-inside: avoid; on individual job/project/education entries so entries never split awkwardly across pages.
-        6. Keep typography crisp (body 9.5pt–10.5pt, clear visual hierarchy, generous line-height ~1.4, balanced whitespace) and omit any empty contact fields or empty sections cleanly.
+        7. Keep typography crisp (body 9.5pt–10.5pt, generous line-height ~1.4, balanced whitespace) and omit any empty contact fields or empty sections cleanly.
         """;
 
     private const string ProfileExtractionSystemPrompt = """

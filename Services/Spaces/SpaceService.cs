@@ -167,6 +167,83 @@ public partial class SpaceService
         return (true, false, ToDetailDto(space, level));
     }
 
+    public async Task<(bool Found, bool Forbidden, byte[]? PhotoBytes, string? ContentType)> GetSpacePhotoAsync(
+        Guid spaceId,
+        Guid callerUserId,
+        bool isOp)
+    {
+        var space = await _dbContext.Spaces
+            .AsNoTracking()
+            .Include(s => s.Members)
+            .FirstOrDefaultAsync(s => s.Id == spaceId);
+
+        if (space is null)
+            return (false, false, null, null);
+
+        var level = ResolveLevel(space, callerUserId, isOp);
+        if (!CanAccess(level))
+            return (true, true, null, null);
+
+        if (space.PhotoBytes is not { Length: > 0 })
+            return (false, false, null, null);
+
+        return (true, false, space.PhotoBytes, string.IsNullOrWhiteSpace(space.PhotoContentType) ? "image/jpeg" : space.PhotoContentType);
+    }
+
+    public async Task<(bool Found, bool Forbidden, string ErrorMessage)> UpdateSpacePhotoAsync(
+        Guid spaceId,
+        Guid callerUserId,
+        bool isOp,
+        byte[] photoBytes,
+        string contentType)
+    {
+        var space = await _dbContext.Spaces
+            .Include(s => s.Members)
+            .FirstOrDefaultAsync(s => s.Id == spaceId);
+
+        if (space is null)
+            return (false, false, "Space not found.");
+
+        var level = ResolveLevel(space, callerUserId, isOp);
+        if (!CanAccess(level))
+            return (true, true, "You do not have access to this space.");
+
+        space.PhotoBytes = photoBytes;
+        space.PhotoContentType = contentType;
+        space.UpdatedAt = DateTime.UtcNow;
+
+        await _dbContext.Context.SaveChangesAsync();
+        _dbContext.Context.ChangeTracker.Clear();
+
+        return (true, false, string.Empty);
+    }
+
+    public async Task<(bool Found, bool Forbidden)> DeleteSpacePhotoAsync(
+        Guid spaceId,
+        Guid callerUserId,
+        bool isOp)
+    {
+        var space = await _dbContext.Spaces
+            .Include(s => s.Members)
+            .FirstOrDefaultAsync(s => s.Id == spaceId);
+
+        if (space is null)
+            return (false, false);
+
+        var level = ResolveLevel(space, callerUserId, isOp);
+        if (!CanAccess(level))
+            return (true, true);
+
+        space.PhotoBytes = null;
+        space.PhotoContentType = null;
+        space.UpdatedAt = DateTime.UtcNow;
+
+        await _dbContext.Context.SaveChangesAsync();
+        _dbContext.Context.ChangeTracker.Clear();
+
+        return (true, false);
+    }
+
     public async Task<(bool Found, bool Forbidden, string ErrorMessage, SpaceDetailDto? Space)> UpdateSpaceDataAsync(
         Guid spaceId,
         Guid callerUserId,
@@ -440,6 +517,7 @@ public partial class SpaceService
             CanDelete: CanManageAccess(role),
             ProfileData: profileData,
             AiStyleGuidance: space.AiStyleGuidance,
+            HasPhoto: space.PhotoBytes is { Length: > 0 },
             CreatedAt: space.CreatedAt,
             UpdatedAt: space.UpdatedAt);
     }

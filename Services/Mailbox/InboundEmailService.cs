@@ -36,11 +36,36 @@ public partial class InboundEmailService
         "Resent-To"
     ];
 
-    private static readonly HashSet<string> CommonWebmailDomains = new(StringComparer.OrdinalIgnoreCase)
+    /// <summary>
+    /// Global consumer webmail providers and shared ATS / job-board relay domains that should never
+    /// be used for sender-domain auto-linking (otherwise unrelated applications on the same provider
+    /// would be matched together). Additional domains can be configured via <c>Email:IgnoredMatchDomains</c>.
+    /// </summary>
+    private static readonly HashSet<string> IgnoredAutoMatchDomains = new(StringComparer.OrdinalIgnoreCase)
     {
-        "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
-        "yahoo.com", "icloud.com", "me.com", "proton.me", "protonmail.com",
-        "wp.pl", "o2.pl", "onet.pl", "interia.pl", "gmx.com", "fastmail.com"
+        // Global consumer webmail
+        "gmail.com", "googlemail.com",
+        "outlook.com", "hotmail.com", "live.com", "msn.com",
+        "yahoo.com", "ymail.com", "rocketmail.com",
+        "icloud.com", "me.com", "mac.com",
+        "proton.me", "protonmail.com", "pm.me",
+        "aol.com", "zoho.com", "zohomail.com",
+        "fastmail.com", "fastmail.fm", "hey.com",
+        "tuta.io", "tutanota.com", "mail.com",
+        "gmx.com", "gmx.net", "gmx.de", "web.de", "t-online.de",
+        "yandex.com", "yandex.ru", "mail.ru",
+        "qq.com", "163.com", "126.com", "naver.com", "daum.net",
+        "orange.fr", "free.fr", "laposte.net", "libero.it", "virgilio.it", "seznam.cz",
+        "wp.pl", "o2.pl", "onet.pl", "interia.pl", "gazeta.pl", "tlen.pl", "poczta.fm",
+        "comcast.net", "verizon.net", "att.net", "btinternet.com", "sky.com",
+
+        // Shared ATS & job board relay domains
+        "linkedin.com", "indeed.com", "indeedemail.com", "glassdoor.com", "wellfound.com", "monster.com",
+        "greenhouse.io", "greenhouse-mail.io", "lever.co", "hire.lever.co", "ashbyhq.com",
+        "workday.com", "myworkday.com", "myworkdayjobs.com", "smartrecruiters.com",
+        "icims.com", "bamboohr.com", "breezy.hr", "workablemail.com", "recruitee.com",
+        "teamtailor.com", "jazzhr.com", "taleo.net", "successfactors.com",
+        "justjoin.it", "nofluffjobs.com", "pracuj.pl"
     };
 
     private readonly IAppDbContext _dbContext;
@@ -115,6 +140,11 @@ public partial class InboundEmailService
 
         if (spaces.Count == 0)
             return new SyncMailboxResultDto(true, 0, 0, "No spaces exist yet.");
+
+        var configuredIgnoredDomains = _configuration.GetSection("Email:IgnoredMatchDomains").Get<string[]>();
+        var extraIgnoredDomains = configuredIgnoredDomains is { Length: > 0 }
+            ? new HashSet<string>(configuredIgnoredDomains.Where(d => !string.IsNullOrWhiteSpace(d)).Select(d => d.Trim()), StringComparer.OrdinalIgnoreCase)
+            : null;
 
         var applications = await _dbContext.CvApplications
             .AsNoTracking()
@@ -192,7 +222,7 @@ public partial class InboundEmailService
 
                     Guid? linkedAppId = null;
                     if (appsBySpace.TryGetValue(spaceId, out var spaceApps))
-                        linkedAppId = TryAutoMatchApplication(fromAddress, subject, spaceApps);
+                        linkedAppId = TryAutoMatchApplication(fromAddress, subject, spaceApps, extraIgnoredDomains);
 
                     toInsert.Add(new SpaceEmail
                     {
@@ -307,7 +337,8 @@ public partial class InboundEmailService
     private static Guid? TryAutoMatchApplication(
         string fromAddress,
         string subject,
-        List<AppMatchInfo> applications)
+        List<AppMatchInfo> applications,
+        HashSet<string>? extraIgnoredDomains)
     {
         if (string.IsNullOrWhiteSpace(fromAddress))
             return null;
@@ -320,7 +351,11 @@ public partial class InboundEmailService
             return exact.Id;
 
         var fromDomain = ExtractDomain(fromAddress);
-        if (!string.IsNullOrWhiteSpace(fromDomain) && !CommonWebmailDomains.Contains(fromDomain))
+        var isIgnoredDomain = !string.IsNullOrWhiteSpace(fromDomain) &&
+                              (IgnoredAutoMatchDomains.Contains(fromDomain) ||
+                               (extraIgnoredDomains is not null && extraIgnoredDomains.Contains(fromDomain)));
+
+        if (!string.IsNullOrWhiteSpace(fromDomain) && !isIgnoredDomain)
         {
             var domainMatch = applications.FirstOrDefault(a =>
                 (!string.IsNullOrWhiteSpace(a.ContactEmail) &&

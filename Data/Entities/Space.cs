@@ -52,6 +52,14 @@ public class Space : IRepositable
     /// </summary>
     public string AiStyleGuidance { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Optional candidate portrait photo embedded into generated CVs.
+    /// </summary>
+    public byte[]? PhotoBytes { get; set; }
+
+    [MaxLength(64)]
+    public string? PhotoContentType { get; set; }
+
     public DateTime CreatedAt { get; set; }
 
     public DateTime UpdatedAt { get; set; }
