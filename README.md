@@ -1,7 +1,5 @@
 # HireMe! — Backend API
 
-SPDX-License-Identifier: AGPL-3.0-only
-
 <p align="left">
   <img src="Assets/logo.png" alt="HireMe! app icon" width="160">
 </p>
