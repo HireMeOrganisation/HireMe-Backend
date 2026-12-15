@@ -50,7 +50,7 @@ public class AuthController : ControllerBase
         return Ok(token.ToBase64());
     }
 
-    public record RegisterRequest(string Username, string Email, string Password, string? TurnstileToken);
+    public record RegisterRequest(string Username, string Email, string Password, string? TurnstileToken=null, string? InviteCode=null);
 
     [HttpPost]
     [AllowAnonymous]
@@ -64,6 +64,17 @@ public class AuthController : ControllerBase
         if (!enableUserRegistration)
             return Unauthorized(new ProblemDetails
                 { Title = "Error", Detail = "User registration is currently disabled." });
+
+        var enableInviteOnly = await _configuratorService.IsTruthy(DefinedSettings.EnableInviteOnly);
+
+        if(enableInviteOnly)
+        {
+            var inviteCode = await _configuratorService.GetOrDefault(DefinedSettings.InviteOnlyCode);
+
+            if (string.IsNullOrWhiteSpace(inviteCode) || request.InviteCode != inviteCode)
+                return Unauthorized(new ProblemDetails
+                    { Title = "Error", Detail = "Invalid or missing invite code." });
+        }
 
         var usesTurnstile = await _configuratorService.IsTruthy(DefinedSettings.EnableTurnstile);
 
@@ -97,6 +108,7 @@ public class AuthController : ControllerBase
         bool EnableTurnstile,
         bool EnablePasswordReset,
         bool EnableDirectAiProfileChat,
+        bool EnableInviteOnly,
         int MaxProfileImportFileSizeMb);
 
     [HttpGet]
@@ -110,6 +122,7 @@ public class AuthController : ControllerBase
             EnableTurnstile: await _configuratorService.IsTruthy(DefinedSettings.EnableTurnstile),
             EnablePasswordReset: await _configuratorService.IsTruthy(DefinedSettings.EnablePasswordReset),
             EnableDirectAiProfileChat: await _configuratorService.IsTruthy(DefinedSettings.EnableDirectAiProfileChat),
+            EnableInviteOnly: await _configuratorService.IsTruthy(DefinedSettings.EnableInviteOnly),
             MaxProfileImportFileSizeMb: Math.Max(
                 await _configuratorService.GetInt(DefinedSettings.MaxProfileImportFileSizeMb, 25), 0)
         );

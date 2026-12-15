@@ -37,6 +37,8 @@ public partial class ConfiguratorStorageComponent
             { DefinedSettings.EnableTurnstile, "true" },
             { DefinedSettings.EnablePasswordReset, "true" },
             { DefinedSettings.EnableDirectAiProfileChat, "true" },
+            { DefinedSettings.EnableInviteOnly, "true" },
+            { DefinedSettings.InviteOnlyCode, Guid.NewGuid().ToString() },
             { DefinedSettings.MaxProfileImportFileSizeMb, "25" },
 
             // Heavy AI defaults
@@ -49,7 +51,7 @@ public partial class ConfiguratorStorageComponent
             { DefinedSettings.HeavyAiAgent, string.Empty },
             { DefinedSettings.HeavyAiTimeoutSeconds, "180" },
             { DefinedSettings.HeavyAiTemperature, "0.4" },
-            { DefinedSettings.HeavyAiMaxTokens, "4096" },
+            { DefinedSettings.HeavyAiMaxTokens, "16384" },
 
             // Workhorse AI defaults
             { DefinedSettings.WorkhorseAiProvider, "OpenCodeGo" },
@@ -61,7 +63,7 @@ public partial class ConfiguratorStorageComponent
             { DefinedSettings.WorkhorseAiAgent, string.Empty },
             { DefinedSettings.WorkhorseAiTimeoutSeconds, "120" },
             { DefinedSettings.WorkhorseAiTemperature, "0.5" },
-            { DefinedSettings.WorkhorseAiMaxTokens, "8192" },
+            { DefinedSettings.WorkhorseAiMaxTokens, "32768" },
         };
 
         var existingSettings = await settingRepository.All();
