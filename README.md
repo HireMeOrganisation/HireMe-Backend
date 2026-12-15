@@ -1,5 +1,7 @@
 # HireMe! — Backend API
 
+SPDX-License-Identifier: AGPL-3.0-only
+
 <p align="left">
   <img src="Assets/logo.png" alt="HireMe! app icon" width="160">
 </p>
@@ -213,3 +215,9 @@ HireMe/
 ├── Program.cs               # Service registration, middleware pipeline, Hangfire & Autorun startup
 └── appsettings*.json        # Environment configuration
 ```
+
+---
+
+## License
+
+HireMe Backend is licensed under the GNU Affero General Public License v3.0 only (`AGPL-3.0-only`). See [LICENSE](LICENSE) for the full license, [LICENSING.md](LICENSING.md) for the license-change policy and commit history, and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for third-party components.
