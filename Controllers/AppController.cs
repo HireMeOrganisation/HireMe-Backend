@@ -1,5 +1,5 @@
 using System.Reflection;
-using Microsoft.AspNetCore.Authorization;
+using HireMe.Attributes;
 using Microsoft.AspNetCore.Mvc;
 
 namespace HireMe.Controllers;
@@ -11,7 +11,7 @@ public class AppController : ControllerBase
     private const string Version = "1.0.0.0";
 
     [HttpGet]
-    [AllowAnonymous]
+    [OpRequired]
     [ProducesResponseType(typeof(string), StatusCodes.Status200OK)]
     public IActionResult GetVersion()
     {
