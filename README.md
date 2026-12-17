@@ -71,9 +71,14 @@ Secrets and infrastructure credentials live in `appsettings.Development.json` / 
     "HangfireConnection": "Host=localhost;Port=5432;Database=hireme;Username=postgres;Password=YOUR_PASSWORD"
   },
   "EnableSwagger": true,
+  "EnableHttpsRedirection": false,
   "AllowedOrigins": [
     "http://localhost:5173"
   ],
+  "Frontend": {
+    "ApiUrl": "",
+    "DefaultLanguage": ""
+  },
   "PrivateKeyPath": "private_key.pem",
   "PublicKeyPath": "public_key.pem",
   "DefaultTokenValidityInSeconds": 86400,
@@ -82,8 +87,14 @@ Secrets and infrastructure credentials live in `appsettings.Development.json` / 
   "PasswordSalt": "REPLACE_WITH_RANDOM_SALT",
   "DefaultAdminUserPassword": "ChangeMe123!",
   "MaxAvatarFileSizeInKilobytes": 12288,
+  "Bootstrap": {
+    "EnableTurnstile": true,
+    "EnableInviteOnly": true,
+    "InviteOnlyCode": ""
+  },
   "Turnstile": {
     "Url": "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+    "SiteKey": "YOUR_CLOUDFLARE_TURNSTILE_SITE_KEY",
     "SecretKey": "YOUR_CLOUDFLARE_TURNSTILE_SECRET"
   },
   "Email": {
@@ -118,6 +129,12 @@ Secrets and infrastructure credentials live in `appsettings.Development.json` / 
 - **Email & IMAP:** Both SMTP and IMAP credentials live strictly under `Email:*` in `appsettings*.json`. `ImapCheckCertificateRevocation` defaults to `false` to prevent macOS/Linux incomplete CRL/OCSP handshake errors while still enforcing full TLS certificate chain and hostname validation.
 - **RSA Keypair:** If `private_key.pem` and `public_key.pem` do not exist on first launch, `CryptoStorageComponent` generates them automatically.
 - **Default Admin Account:** Seeded on first run as an Op using `DefaultAdminUserPassword`.
+- **Frontend runtime configuration (`Frontend:*`):** `Frontend:ApiUrl` (fallback: legacy `ApiUrl`, default `""`) and `Frontend:DefaultLanguage` (fallback: legacy `DefaultLanguage`, default `""`) are served to the SPA through `GET /config.js` (see below). An empty `ApiUrl` means same-origin API calls. Environment variables: `Frontend__ApiUrl`, `Frontend__DefaultLanguage`.
+- **Turnstile site key (`Turnstile:SiteKey`):** Public Cloudflare Turnstile site key exposed to the frontend via the anonymous `GET /Auth/GetPublicSettings` endpoint as `turnstileSiteKey` (empty string when unset). Keep `Turnstile:SecretKey` server-side only. Environment variable: `Turnstile__SiteKey`.
+- **Bootstrap-only settings (`Bootstrap:*`):** `Bootstrap:EnableTurnstile` (bool, default `true`), `Bootstrap:EnableInviteOnly` (bool, default `true`) and `Bootstrap:InviteOnlyCode` (string, default random GUID) are seeded into the `Settings` table **only when the corresponding row does not exist yet** (e.g. on first start of a fresh database). Once rows exist, the database is the source of truth and later config/env changes are ignored; manage those values in the **App Configuration** UI. Environment variables: `Bootstrap__EnableTurnstile`, `Bootstrap__EnableInviteOnly`, `Bootstrap__InviteOnlyCode`.
+- **HTTPS redirection (`EnableHttpsRedirection`):** Disabled by default (`false`) so TLS can be terminated by a reverse proxy (e.g. Caddy) without redirect loops. Set to `true` only when Kestrel itself serves HTTPS or when the proxy forwards `X-Forwarded-Proto` and you want HTTP requests redirected.
+- **Forwarded headers:** `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` are honored from reverse proxies. The default loopback-only `KnownProxies` / `KnownIPNetworks` allow-lists are cleared so the proxy container network is trusted.
+- **Email toggle (`Email:Enable`):** When `false`, no SMTP sender is registered and email-dependent features log a warning and skip sending, so the backend can start without an SMTP server (e.g. during initial Docker setup). Set to `true` and configure the `Email:*` SMTP/IMAP values to enable email.
 
 ---
 
@@ -146,6 +163,52 @@ EF Core migrations apply automatically on startup via `AutoMigration` (`[Autorun
 dotnet ef migrations add <MigrationName> --output-dir Data/Migrations
 ```
 
+> **Startup order:** migrations and default seeding run during startup (`LaunchAutorun`), so PostgreSQL must be reachable when the backend process starts. `/healthz` is intended for liveness/readiness probes after startup (e.g. when the database becomes unavailable at runtime).
+
+---
+
+## Runtime Endpoints & SPA Hosting
+
+The backend can serve the built frontend and the API from the same origin. When a built frontend `dist/` has been copied into `wwwroot/` (including `wwwroot/index.html`), Kestrel serves it anonymously:
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /config.js` | Anonymous, `Cache-Control: no-store`, `Content-Type: application/javascript; charset=utf-8`. Returns `window.__HIREME_CONFIG__ = {"apiUrl":"...","defaultLanguage":"..."};` built from `Frontend:ApiUrl`/`Frontend:DefaultLanguage` (falling back to `ApiUrl`/`DefaultLanguage`, defaulting to `""`). Always generated dynamically — a placeholder `wwwroot/config.js` shipped in the frontend dist is never served. |
+| `GET /healthz` | Anonymous health probe. Returns `200` with `{"status":"healthy"}` when `IAppDbContext.Context.Database.CanConnectAsync` succeeds, otherwise `503` with `{"status":"unhealthy"}` (`Cache-Control: no-store`). |
+| Static assets (`/assets/*`, `/favicon.png`, …) | Served anonymously from `wwwroot`. Missing files return `404` (never `index.html`). |
+| SPA client routes (`/login`, `/dashboard/...`, …) | Anonymous `MapFallbackToFile("index.html")` fallback (only mapped when `wwwroot/index.html` exists). |
+| API routes (`/Auth/*`, `/Spaces/*`, `/AdminUsers/*`, `/AdminConfig/*`, `/AdminHangfire/*`, `/App/*`, `/Avatar/*`, `/CvTracker/*`, `/Mailbox/*`, `/WeatherForecast/*`, `/api/*`) | Existing token/Op authorization behavior from `SecurityMiddleware` and endpoint attributes is unchanged. Unmatched paths under these prefixes return `404` (via `AllowAnonymous` catch-all endpoints) instead of falling through to `index.html`, even for unauthenticated callers. |
+| `/swagger` | Public when `EnableSwagger` is `true`; unmatched `/swagger` paths return `404` (not the SPA) when disabled. |
+| `/hangfire` | Op-gated dashboard (bearer token or the short-lived dashboard cookie issued by `/AdminHangfire/CreateSession`); unmatched `/hangfire` paths return `404` after the Op check. |
+
+Because `wwwroot/index.html` is checked at startup, running the backend without a built frontend (no `wwwroot/`) still works: `/config.js`, `/healthz` and the API behave normally, while SPA paths return `404`. Shared API route prefixes live in `Helpers/ApiRoutePrefixes.cs` and are used by both the 404 catch-all endpoint mapping in `Program.cs` and the anonymous-path gate in `Middlewares/SecurityMiddleware.cs`.
+
+---
+
+## Docker & Reverse Proxy Deployment
+
+The Docker image serves the SPA and API from a single Kestrel container behind a reverse proxy (Caddy/Traefik/nginx) that terminates TLS:
+
+1. **Build the frontend** (`npm run build` in the frontend repo) and copy its `dist/` output into the backend `wwwroot/` before `dotnet publish` (or copy it to the published app's `wwwroot/`). Include the frontend's `config.js` stub; it is overridden at runtime by `GET /config.js`.
+2. **Configure environment variables** rather than baking secrets into images (double underscore `__` maps to `:` in configuration), for example:
+   ```bash
+   ConnectionStrings__DefaultConnection="Host=postgres;Port=5432;Database=hireme;Username=hireme;Password=..."
+   ConnectionStrings__HangfireConnection="Host=postgres;Port=5432;Database=hireme;Username=hireme;Password=..."
+   Frontend__ApiUrl=""
+   Frontend__DefaultLanguage="en"
+   Turnstile__SiteKey="..."
+   Turnstile__SecretKey="..."
+   Bootstrap__EnableTurnstile=true
+   Bootstrap__EnableInviteOnly=true
+   Bootstrap__InviteOnlyCode="..."
+   EnableHttpsRedirection=false
+   ```
+3. **Health check:** point the container health check at `GET /healthz` (the backend listens on the ASP.NET Core URLs configured via `ASPNETCORE_URLS`, default Kestrel port 8080 in the official .NET images). Ensure PostgreSQL is healthy before the container starts because startup migrations fail fast if the database is unreachable.
+4. **Reverse proxy:** forward `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` (Caddy's `reverse_proxy` does this by default). Leave `EnableHttpsRedirection=false` when Caddy terminates TLS and redirects HTTP→HTTPS itself; set it to `true` only if Kestrel/the proxy should handle HTTPS redirects and `X-Forwarded-Proto`/`ASPNETCORE_HTTPS_PORT` is configured.
+5. **Single origin:** with `Frontend__ApiUrl=""`, the SPA calls `/Auth/*`, `/Spaces/*`, etc. on the same origin; CORS (`AllowedOrigins`) is only relevant for separate-origin development setups.
+
+> **Local development secrets:** `appsettings.Development.json` in a developer working tree can contain real local credentials. It is not required inside images; prefer environment variables or mounted production configuration and exclude development settings from Docker build contexts.
+
 ---
 
 ## OpenCode Go Multi-Turn Virtual Tools
@@ -168,6 +231,8 @@ When an AI slot uses the **OpenCode Go** provider (OpenAI or Anthropic wire form
 ---
 
 ## API Overview
+
+Runtime endpoints outside the controller routes: `GET /config.js` (frontend runtime config) and `GET /healthz` (database health probe) — both anonymous, see [Runtime Endpoints & SPA Hosting](#runtime-endpoints--spa-hosting).
 
 | Controller | Route Prefix | Key Endpoints |
 | --- | --- | --- |
@@ -194,6 +259,7 @@ HireMe/
 │   ├── Dtos/                # Shared DTOs
 │   ├── Entities/            # EF Core entities (User, Op, Space, SpaceMember, CvApplication, GeneratedCv, SpaceEmail, Setting, ...)
 │   └── Migrations/          # EF Core PostgreSQL migrations
+├── Helpers/                 # Shared helpers (ApiRoutePrefixes, PEM/Try helpers)
 ├── Middlewares/             # SecurityMiddleware (JWT auth, Op checks, Hangfire cookie gate)
 ├── Services/
 │   ├── Ai/                  # AiProviderService, AiModels, AiTools, HireMeVirtualToolSet
@@ -211,6 +277,7 @@ HireMe/
 │   ├── TokenManager/        # JWT token generation & validation
 │   └── UserManager/         # User auth, ban/disable enforcement, password reset
 ├── Program.cs               # Service registration, middleware pipeline, Hangfire & Autorun startup
+├── wwwroot/                 # Optional built SPA assets (served on same origin; empty in backend-only dev runs)
 └── appsettings*.json        # Environment configuration
 ```
 

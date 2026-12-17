@@ -14,12 +14,14 @@ public partial class ConfiguratorStorageComponent
 {
     private readonly ILogger<ConfiguratorStorageComponent> _logger;
     private readonly ServiceResolver<IRepository<Setting>> _settingRepositoryResolver;
+    private readonly IConfiguration _configuration;
 
     public ConfiguratorStorageComponent(ServiceResolver<IRepository<Setting>> settingRepositoryResolver,
-        ILogger<ConfiguratorStorageComponent> logger)
+        ILogger<ConfiguratorStorageComponent> logger, IConfiguration configuration)
     {
         _settingRepositoryResolver = settingRepositoryResolver;
         _logger = logger;
+        _configuration = configuration;
     }
 
     public ConcurrentDictionary<string, string> SettingsCache { get; } = new();
@@ -30,15 +32,25 @@ public partial class ConfiguratorStorageComponent
         using var settingRepositoryScope = _settingRepositoryResolver.ResolveScoped();
         var settingRepository = settingRepositoryScope.Component;
 
+        // Bootstrap-only defaults for security-sensitive settings: these are seeded into the database
+        // only when the corresponding row does not exist yet. Existing rows always win, so once the
+        // database has a value (e.g. changed in the App Configuration UI) config changes have no effect.
+        var bootstrapEnableTurnstile = _configuration.GetValue<bool?>("Bootstrap:EnableTurnstile") ?? true;
+        var bootstrapEnableInviteOnly = _configuration.GetValue<bool?>("Bootstrap:EnableInviteOnly") ?? true;
+        var bootstrapInviteOnlyCode = _configuration["Bootstrap:InviteOnlyCode"];
+        bootstrapInviteOnlyCode = string.IsNullOrWhiteSpace(bootstrapInviteOnlyCode)
+            ? Guid.NewGuid().ToString()
+            : bootstrapInviteOnlyCode.Trim();
+
         var defaultValues = new Dictionary<DefinedSettings, string>
         {
             { DefinedSettings.EnableUserRegistration, "true" },
             { DefinedSettings.EnableUserLogin, "true" },
-            { DefinedSettings.EnableTurnstile, "true" },
+            { DefinedSettings.EnableTurnstile, bootstrapEnableTurnstile ? "true" : "false" },
             { DefinedSettings.EnablePasswordReset, "true" },
             { DefinedSettings.EnableDirectAiProfileChat, "true" },
-            { DefinedSettings.EnableInviteOnly, "true" },
-            { DefinedSettings.InviteOnlyCode, Guid.NewGuid().ToString() },
+            { DefinedSettings.EnableInviteOnly, bootstrapEnableInviteOnly ? "true" : "false" },
+            { DefinedSettings.InviteOnlyCode, bootstrapInviteOnlyCode },
             { DefinedSettings.MaxProfileImportFileSizeMb, "25" },
 
             // Heavy AI defaults

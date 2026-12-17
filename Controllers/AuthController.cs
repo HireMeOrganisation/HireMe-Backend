@@ -17,16 +17,18 @@ public class AuthController : ControllerBase
     private readonly IConfiguratorService _configuratorService;
     private readonly ISelfUserManagerService _selfUserManagerService;
     private readonly ICloudflareService _cloudflareService;
+    private readonly IConfiguration _configuration;
 
     public AuthController(IUserManagerService userManagerService, IRequestDataService requestDataService,
         IConfiguratorService configuratorService, ISelfUserManagerService selfUserManagerService,
-        ICloudflareService cloudflareService)
+        ICloudflareService cloudflareService, IConfiguration configuration)
     {
         _userManagerService = userManagerService;
         _requestDataService = requestDataService;
         _configuratorService = configuratorService;
         _selfUserManagerService = selfUserManagerService;
         _cloudflareService = cloudflareService;
+        _configuration = configuration;
     }
 
     public record LoginRequest(string Email, string Password, bool ExtendedPeriod = false);
@@ -109,7 +111,8 @@ public class AuthController : ControllerBase
         bool EnablePasswordReset,
         bool EnableDirectAiProfileChat,
         bool EnableInviteOnly,
-        int MaxProfileImportFileSizeMb);
+        int MaxProfileImportFileSizeMb,
+        string TurnstileSiteKey);
 
     [HttpGet]
     [AllowAnonymous]
@@ -124,7 +127,9 @@ public class AuthController : ControllerBase
             EnableDirectAiProfileChat: await _configuratorService.IsTruthy(DefinedSettings.EnableDirectAiProfileChat),
             EnableInviteOnly: await _configuratorService.IsTruthy(DefinedSettings.EnableInviteOnly),
             MaxProfileImportFileSizeMb: Math.Max(
-                await _configuratorService.GetInt(DefinedSettings.MaxProfileImportFileSizeMb, 25), 0)
+                await _configuratorService.GetInt(DefinedSettings.MaxProfileImportFileSizeMb, 25), 0),
+            // Public Turnstile site key for the frontend widget; an empty string disables rendering.
+            TurnstileSiteKey: _configuration["Turnstile:SiteKey"] ?? string.Empty
         );
 
         return Ok(settings);

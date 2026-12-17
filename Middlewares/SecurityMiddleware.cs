@@ -1,4 +1,5 @@
 using HireMe.Attributes;
+using HireMe.Helpers;
 using HireMe.Services.RequestData;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -23,34 +24,26 @@ public class SecurityMiddleware
             return;
         }
 
-        var prefix = GetFirstPathSegment(context.Request.Path).ToLowerInvariant();
+        var prefix = ApiRoutePrefixes.GetFirstPathSegment(context.Request.Path).ToLowerInvariant();
 
-        var (mustBeOp, mustBeAuthenticated, skip) = prefix switch
+        // Swagger UI and the OpenAPI document are public.
+        if (prefix == "swagger")
         {
-            "swagger" => (false, false, false),
-            "hangfire" => (true, true, false),
-            _ => (false, true, true)
-        };
+            await _next(context);
+            return;
+        }
 
-        if (!skip)
+        // Hangfire dashboard requires an authenticated operator (bearer token or dashboard cookie).
+        if (prefix == "hangfire")
         {
-            if(!mustBeAuthenticated)
-            {
-                await _next(context);
-                return;
-            }
-
-            if (!await AuthCheck(context, requestDataService, mustBeOp))
+            if (!await AuthCheck(context, requestDataService, mustBeOp: true))
                 return;
 
-            if (prefix == "hangfire")
+            context.Response.OnStarting(() =>
             {
-                context.Response.OnStarting(() =>
-                {
-                    context.Response.Headers.Remove("X-Frame-Options");
-                    return Task.CompletedTask;
-                });
-            }
+                context.Response.Headers.Remove("X-Frame-Options");
+                return Task.CompletedTask;
+            });
 
             await _next(context);
             return;
@@ -58,6 +51,16 @@ public class SecurityMiddleware
 
         var endpoint = context.GetEndpoint();
         var isAnonymousEndpoint = endpoint?.Metadata.GetMetadata<AllowAnonymousAttribute>() is not null;
+
+        // Non-API paths are anonymous: static SPA assets (/assets/* and any file-extension path),
+        // SPA client-side routes served by the MapFallbackToFile index.html fallback, /config.js and
+        // /healthz. Static files and 404s match no endpoint; the fallback, runtime config and health
+        // endpoints are mapped AllowAnonymous. Anything else is still gated below.
+        if (!ApiRoutePrefixes.IsApiPrefix(prefix) && (endpoint is null || isAnonymousEndpoint))
+        {
+            await _next(context);
+            return;
+        }
 
         if (isAnonymousEndpoint)
         {
@@ -113,21 +116,5 @@ public class SecurityMiddleware
         }
 
         return true;
-    }
-
-    /// <summary>
-    /// Extracts the first segment of the provided path, which is typically used to determine the base route of the request.
-    /// For example, given a path of "/api/users/123", this method will return "api".
-    /// </summary>
-    /// <param name="path">The <see cref="PathString"/> representing the request path.</param>
-    /// <returns>The first segment of the path as a string, or an empty string if the path is empty or only contains slashes.</returns>
-    private static string GetFirstPathSegment(PathString path)
-    {
-        var span = path.Value.AsSpan().TrimStart('/');
-        if (span.IsEmpty)
-            return string.Empty;
-
-        var slashIndex = span.IndexOf('/');
-        return (slashIndex >= 0 ? span[..slashIndex] : span).ToString();
     }
 }
